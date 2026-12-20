@@ -1,0 +1,18 @@
+# Compiled binary for this project
+/japt
+
+# Common Go build & test outputs
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Environment / local config files
+.env
