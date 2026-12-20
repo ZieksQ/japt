@@ -19,9 +19,16 @@ type Defaults struct {
 }
 
 type Sound struct {
-	Enabled bool   `toml:"enabled"`
-	Alarm   string `toml:"alarm"`
-	Music   string `toml:"music"`
+	Enabled   bool   `toml:"enabled"`
+	Dir       string `toml:"dir"`        // folder with alarm.* (and music.*)
+	Alarm     string `toml:"alarm"`      // file
+	Music     string `toml:"music"`      // file = loop it, folder = playlist
+	MusicMode string `toml:"music_mode"` // next | loop | random
+	LoopAlarm bool   `toml:"loop_alarm"` // ring until the next phase is started
+}
+
+type Obsidian struct {
+	Vault string `toml:"vault"`
 }
 
 type Notifications struct {
@@ -60,6 +67,7 @@ type Config struct {
 	Defaults      Defaults      `toml:"defaults"`
 	Sound         Sound         `toml:"sound"`
 	Notifications Notifications `toml:"notifications"`
+	Obsidian      Obsidian      `toml:"obsidian"`
 	UI            UI            `toml:"ui"`
 	Theme         Theme         `toml:"theme"`
 }
@@ -67,7 +75,7 @@ type Config struct {
 func Default() Config {
 	return Config{
 		Defaults:      Defaults{Work: 25, ShortBreak: 5, LongBreak: 15, Intervals: 3},
-		Sound:         Sound{Enabled: true},
+		Sound:         Sound{Enabled: true, MusicMode: "next"},
 		Notifications: Notifications{Enabled: true},
 		UI: UI{
 			Clock: "big", ProgressBar: true, BarFilled: "█", BarEmpty: "░", Border: "rounded",
@@ -99,11 +107,17 @@ func Path() string      { return filepath.Join(ConfigDir(), "config.toml") }
 func DBPath() string    { return filepath.Join(DataDir(), "japt.db") }
 
 func expand(p string) string {
+	if p == "~" {
+		return home()
+	}
 	if strings.HasPrefix(p, "~/") {
 		return filepath.Join(home(), p[2:])
 	}
 	return p
 }
+
+// Expand resolves a leading "~" in a user-supplied path.
+func Expand(p string) string { return expand(p) }
 
 // Load never fails hard: on error it returns defaults plus the error.
 func Load() (Config, error) {
@@ -152,6 +166,14 @@ func (c *Config) normalize() {
 	}
 	c.Sound.Alarm = expand(c.Sound.Alarm)
 	c.Sound.Music = expand(c.Sound.Music)
+	c.Sound.Dir = expand(c.Sound.Dir)
+	switch strings.ToLower(strings.TrimSpace(c.Sound.MusicMode)) {
+	case "loop", "random":
+		c.Sound.MusicMode = strings.ToLower(strings.TrimSpace(c.Sound.MusicMode))
+	default:
+		c.Sound.MusicMode = "next"
+	}
+	c.Obsidian.Vault = expand(c.Obsidian.Vault)
 }
 
 // InitFiles writes example config.toml and colors.toml if they don't exist.
@@ -184,8 +206,15 @@ auto_start = false # start the next phase automatically
 
 [sound]
 enabled = true
-alarm = ""         # path to a sound file; empty = sound_dir/alarm.* or built-in chime
-music = ""         # looped during focus; empty = sound_dir/music.* or none
+dir = ""           # folder holding alarm.* and music.*  (or: japt sound-dir <dir>)
+alarm = ""         # path to a sound file; empty = dir/alarm.* or built-in chime
+music = ""         # focus music. A file loops; a folder is a playlist  (or: japt music <path>)
+                   # empty = dir/music.* (file) or dir/music/ (playlist) or none
+music_mode = "next" # playlist order: "next" (in order) | "loop" (repeat track) | "random"
+loop_alarm = false # true = alarm rings until you start the next focus/break
+
+[obsidian]
+vault = ""         # your Obsidian vault folder  (or: japt obsidian --vault-dir <dir>)
 
 [notifications]
 enabled = true     # desktop notification via notify-send

@@ -1,0 +1,30 @@
+version: 2
+project_name: japt
+
+builds:
+  - env: [CGO_ENABLED=0]
+    goos: [linux, darwin]
+    goarch: [amd64, arm64]
+    ldflags: ["-s -w -X main.version={{.Version}}"]
+
+archives:
+  - formats: [tar.gz]
+    files: [README.md, LICENSE, docs/*]
+
+nfpms:
+  - package_name: japt
+    homepage: https://github.com/YOUR_USER/japt
+    maintainer: Your Name <you@example.com>
+    description: Just another pomodoro timer (TUI) with playlist and Obsidian integration
+    license: MIT
+    formats: [rpm, deb, archlinux]
+    recommends: [mpv]
+    suggests: [libnotify]
+    contents:
+      - src: README.md
+        dst: /usr/share/doc/japt/README.md
+      - src: docs/CONFIGURATION.md
+        dst: /usr/share/doc/japt/CONFIGURATION.md
+
+checksum:
+  name_template: SHA256SUMS
