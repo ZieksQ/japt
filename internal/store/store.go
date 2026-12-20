@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS task_links (
+  task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+  path TEXT NOT NULL, line INTEGER NOT NULL, raw TEXT NOT NULL
+);
 `
 
 func Open(path string) (*Store, error) {
@@ -198,6 +202,19 @@ func (s *Store) SaveTaskState(t Task) error {
 	return err
 }
 
+// UpdateTask changes a task's name and times. A phase that hasn't started yet
+// (no open session) gets the new length right away; a running one keeps its
+// remaining time and the new lengths apply from the next phase.
+func (s *Store) UpdateTask(id int64, name string, work, short, long, intervals int) error {
+	_, err := s.db.Exec(`UPDATE tasks SET name=?, work_secs=?, short_secs=?, long_secs=?, intervals=?,
+		remaining_secs = CASE WHEN session_id=0
+			THEN (CASE phase WHEN 'work' THEN ? WHEN 'short' THEN ? ELSE ? END)
+			ELSE remaining_secs END,
+		updated_at=? WHERE id=?`,
+		name, work, short, long, intervals, work, short, long, time.Now().Unix(), id)
+	return err
+}
+
 func (s *Store) FinishTask(id int64) error {
 	now := time.Now().Unix()
 	_, err := s.db.Exec(`UPDATE tasks SET status='done', session_id=0, finished_at=?, updated_at=? WHERE id=?`, now, now, id)
@@ -275,6 +292,48 @@ GROUP BY t.id ORDER BY t.id DESC`)
 		}
 		x.CreatedAt = time.Unix(created, 0)
 		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// ---- obsidian links ----
+
+// Link ties a task to a checkbox line in an Obsidian note.
+type Link struct {
+	TaskID int64
+	Path   string
+	Line   int
+	Raw    string
+}
+
+func (s *Store) SetLink(taskID int64, path string, line int, raw string) error {
+	_, err := s.db.Exec(`INSERT INTO task_links(task_id,path,line,raw) VALUES(?,?,?,?)
+		ON CONFLICT(task_id) DO UPDATE SET path=excluded.path, line=excluded.line, raw=excluded.raw`,
+		taskID, path, line, raw)
+	return err
+}
+
+func (s *Store) GetLink(taskID int64) (Link, bool) {
+	l := Link{TaskID: taskID}
+	err := s.db.QueryRow(`SELECT path,line,raw FROM task_links WHERE task_id=?`, taskID).Scan(&l.Path, &l.Line, &l.Raw)
+	return l, err == nil
+}
+
+// ActiveLinks returns the links of tasks that are still open.
+func (s *Store) ActiveLinks() ([]Link, error) {
+	rows, err := s.db.Query(`SELECT l.task_id,l.path,l.line,l.raw FROM task_links l
+		JOIN tasks t ON t.id=l.task_id WHERE t.status='active'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Link
+	for rows.Next() {
+		var l Link
+		if err := rows.Scan(&l.TaskID, &l.Path, &l.Line, &l.Raw); err != nil {
+			return nil, err
+		}
+		out = append(out, l)
 	}
 	return out, rows.Err()
 }
