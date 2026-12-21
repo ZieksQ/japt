@@ -78,6 +78,15 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_task ON sessions(task_id);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS focus_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  session_id INTEGER NOT NULL DEFAULT 0,
+  app TEXT NOT NULL,
+  started_at INTEGER NOT NULL, ended_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_focus_task ON focus_log(task_id);
+CREATE INDEX IF NOT EXISTS idx_focus_time ON focus_log(started_at, ended_at);
 CREATE TABLE IF NOT EXISTS task_links (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
   path TEXT NOT NULL, line INTEGER NOT NULL, raw TEXT NOT NULL
@@ -294,6 +303,101 @@ GROUP BY t.id ORDER BY t.id DESC`)
 		out = append(out, x)
 	}
 	return out, rows.Err()
+}
+
+// ---- focused apps ----
+
+// StartFocus opens an interval during which app had the focus.
+func (s *Store) StartFocus(taskID, sessionID int64, app string, at int64) (int64, error) {
+	r, err := s.db.Exec(`INSERT INTO focus_log(task_id,session_id,app,started_at,ended_at) VALUES(?,?,?,?,?)`,
+		taskID, sessionID, app, at, at)
+	if err != nil {
+		return 0, err
+	}
+	return r.LastInsertId()
+}
+
+// EndFocus sets the end of an interval (also used to checkpoint a running one).
+func (s *Store) EndFocus(id, at int64) error {
+	_, err := s.db.Exec(`UPDATE focus_log SET ended_at=MAX(started_at, ?) WHERE id=?`, at, id)
+	return err
+}
+
+func (s *Store) DropFocus(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM focus_log WHERE id=?`, id)
+	return err
+}
+
+// AppStat is the time spent in one app.
+type AppStat struct {
+	App  string
+	Secs int
+}
+
+// NoLimit is a "to" bound for AppTotals that never excludes anything.
+const NoLimit = int64(1) << 62
+
+// AppTotals sums the focus time per app inside [from, to) (unix seconds).
+// Intervals crossing a bound are clipped to it. taskID 0 means every task.
+func (s *Store) AppTotals(taskID, from, to int64) ([]AppStat, error) {
+	rows, err := s.db.Query(`
+SELECT app, SUM(MAX(0, MIN(ended_at, ?) - MAX(started_at, ?))) AS secs
+FROM focus_log
+WHERE (? = 0 OR task_id = ?) AND ended_at > ? AND started_at < ?
+GROUP BY app HAVING secs > 0
+ORDER BY secs DESC, app`, to, from, taskID, taskID, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []AppStat
+	for rows.Next() {
+		var a AppStat
+		if err := rows.Scan(&a.App, &a.Secs); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	return out, rows.Err()
+}
+
+// HasFocusLog reports whether any app time was ever recorded.
+func (s *Store) HasFocusLog() bool {
+	var n int
+	_ = s.db.QueryRow(`SELECT COUNT(*) FROM focus_log`).Scan(&n)
+	return n > 0
+}
+
+// ---- history over time ----
+
+// SessionsBetween returns every session that started in [from, to).
+func (s *Store) SessionsBetween(from, to int64) ([]Session, error) {
+	rows, err := s.db.Query(`SELECT id,type,planned_secs,actual_secs,extensions,pauses,outcome,started_at
+		FROM sessions WHERE started_at>=? AND started_at<? ORDER BY id`, from, to)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		var x Session
+		var started int64
+		if err := rows.Scan(&x.ID, &x.Type, &x.Planned, &x.Actual, &x.Ext, &x.Pauses, &x.Outcome, &started); err != nil {
+			return nil, err
+		}
+		x.Started = time.Unix(started, 0)
+		out = append(out, x)
+	}
+	return out, rows.Err()
+}
+
+// FirstSession is when the oldest session started (false when there is none).
+func (s *Store) FirstSession() (time.Time, bool) {
+	var n sql.NullInt64
+	if err := s.db.QueryRow(`SELECT MIN(started_at) FROM sessions`).Scan(&n); err != nil || !n.Valid {
+		return time.Time{}, false
+	}
+	return time.Unix(n.Int64, 0), true
 }
 
 // ---- obsidian links ----

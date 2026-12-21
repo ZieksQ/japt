@@ -14,6 +14,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"japt/internal/activity"
 	"japt/internal/config"
 	"japt/internal/obsidian"
 	"japt/internal/sound"
@@ -105,15 +106,32 @@ type Model struct {
 	stats    []store.TaskStat
 	tbl      table.Model
 	sessions []store.Session
+
+	rec *activity.Recorder // nil unless [activity] enabled = true
+
+	hTab      histTab
+	hRange    histRange
+	span      span
+	sum       summary
+	rangeApps []store.AppStat // all tasks, inside the selected range
+	taskApps  []store.AppStat // selected task, all time
 }
 
 func New(cfg config.Config, db *store.Store, snd *sound.Player, alarm string) *Model {
 	m := &Model{cfg: cfg, db: db, snd: snd, alarm: alarm, sty: newStyles(cfg)}
+	if cfg.Activity.Enabled {
+		m.rec = activity.New(db, activity.Options{
+			Backend: cfg.Activity.Backend, MinSecs: cfg.Activity.MinSecs, Ignore: cfg.Activity.Ignore,
+		})
+	}
 	m.reloadTasks()
 	return m
 }
 
 func (m *Model) Init() tea.Cmd { return nil }
+
+// Close stops app tracking; main calls it when the program ends.
+func (m *Model) Close() { m.rec.End() }
 
 func dur(t store.Task, ph string) time.Duration {
 	switch ph {
@@ -240,6 +258,7 @@ func (m *Model) shutdown() {
 	if m.sc == scTimer && m.t != nil {
 		m.persist()
 	}
+	m.rec.End()
 	m.snd.Music.Stop()
 	m.snd.StopAlarm()
 }
@@ -548,6 +567,7 @@ func (m *Model) persist() {
 	t.task.Remaining = int(math.Ceil(left.Seconds()))
 	t.task.SessionID = t.sessionID
 	_ = m.db.SaveTaskState(t.task)
+	m.rec.Flush()
 }
 
 func (m *Model) start() {
@@ -566,6 +586,11 @@ func (m *Model) start() {
 	} else {
 		m.snd.Music.Stop()
 	}
+	if t.started && (t.task.Phase == phWork || m.cfg.Activity.TrackBreaks) {
+		m.rec.Begin(t.task.ID, t.sessionID) // looks up the WM IPC and follows the focus
+	} else {
+		m.rec.End()
+	}
 	m.persist()
 }
 
@@ -575,6 +600,7 @@ func (m *Model) pause() {
 	t.running = false
 	t.pauses++
 	m.snd.Music.Hold()
+	m.rec.End()
 	m.persist()
 }
 
@@ -593,6 +619,7 @@ func (m *Model) addMinute() {
 // finish closes the current phase and loads the next one (waiting for space unless auto_start).
 func (m *Model) finish(outcome string) {
 	t := m.t
+	m.rec.End()
 	m.snd.Music.Stop()
 	m.snd.StopAlarm()
 	if t.started {
@@ -641,6 +668,7 @@ func notify(title, body string) {
 }
 
 func (m *Model) leaveTimer() {
+	m.rec.End()
 	m.snd.Music.Stop()
 	m.snd.StopAlarm()
 	if m.t != nil {
@@ -673,6 +701,7 @@ func (m *Model) timerKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.confirm, m.msg = true, "Press d again to finish this task for good"
 			break
 		}
+		m.rec.End()
 		m.snd.Music.Stop()
 		m.snd.StopAlarm()
 		if m.t.started {
@@ -812,6 +841,9 @@ func (m *Model) timerView() string {
 	}
 	rows = append(rows, "", status,
 		m.sty.muted.Render(fmt.Sprintf("+1m ×%d · paused ×%d · pomodoros %d", t.ext, t.pauses, t.task.WorkDone)))
+	if tl := m.trackLine(); tl != "" {
+		rows = append(rows, m.sty.muted.Render(tl))
+	}
 	if ph == phWork {
 		if ml := m.musicLines(); len(ml) > 0 {
 			rows = append(rows, "")
@@ -824,141 +856,6 @@ func (m *Model) timerView() string {
 	rows = append(rows, "", m.hint("space pause · + add 1 min · s skip · d done · esc menu"))
 	body := lipgloss.JoinVertical(lipgloss.Center, rows...)
 	return m.center(m.sty.box.Render(body))
-}
-
-// ---------------------------------------------------------------- history
-
-func (m *Model) openHistory() {
-	m.stats, _ = m.db.History()
-	cols := []table.Column{
-		{Title: "Task", Width: 18}, {Title: "Status", Width: 7}, {Title: "Pomos", Width: 6},
-		{Title: "Focus", Width: 8}, {Title: "Break", Width: 8}, {Title: "Total", Width: 8},
-		{Title: "+1m F", Width: 6}, {Title: "+1m B", Width: 6}, {Title: "Pauses", Width: 7},
-	}
-	var rows []table.Row
-	for _, s := range m.stats {
-		rows = append(rows, table.Row{
-			s.Name, s.Status, strconv.Itoa(s.Pomodoros),
-			fmtDur(s.FocusSecs), fmtDur(s.BreakSecs), fmtDur(s.FocusSecs + s.BreakSecs),
-			strconv.Itoa(s.FocusExt), strconv.Itoa(s.BreakExt), strconv.Itoa(s.Pauses),
-		})
-	}
-	height := max(3, min(len(rows)+1, 8))
-	m.tbl = table.New(table.WithColumns(cols), table.WithRows(rows), table.WithFocused(true), table.WithHeight(height))
-	st := table.DefaultStyles()
-	st.Header = st.Header.Bold(true).Foreground(m.sty.primary.GetForeground()).
-		BorderStyle(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color(m.cfg.Theme.Border)).BorderBottom(true)
-	st.Cell = st.Cell.Foreground(m.sty.text.GetForeground())
-	st.Selected = lipgloss.NewStyle().Bold(true).Foreground(m.sty.accent.GetForeground())
-	m.tbl.SetStyles(st)
-	m.loadSessions()
-	m.sc = scHistory
-}
-
-func (m *Model) loadSessions() {
-	m.sessions = nil
-	if len(m.stats) == 0 {
-		return
-	}
-	i := m.tbl.Cursor()
-	if i >= 0 && i < len(m.stats) {
-		m.sessions, _ = m.db.SessionsFor(m.stats[i].ID)
-	}
-}
-
-func (m *Model) historyKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
-	switch k.String() {
-	case "esc", "q", "h":
-		m.sc = scMenu
-		return m, nil
-	}
-	var cmd tea.Cmd
-	m.tbl, cmd = m.tbl.Update(k)
-	m.loadSessions()
-	return m, cmd
-}
-
-type point struct{ focus, pauses, extF, extB float64 }
-
-func buildPoints(ss []store.Session) []point {
-	var pts []point
-	for _, s := range ss {
-		if s.Type == phWork {
-			pts = append(pts, point{focus: float64(s.Actual) / 60, pauses: float64(s.Pauses), extF: float64(s.Ext)})
-		} else if len(pts) > 0 {
-			pts[len(pts)-1].extB += float64(s.Ext) // break extensions belong to the focus session before them
-		}
-	}
-	return pts
-}
-
-func (m *Model) graph() string {
-	pts := buildPoints(m.sessions)
-	if len(pts) == 0 {
-		return m.sty.muted.Render("No focus sessions recorded for this task yet.")
-	}
-	limit := 40
-	if m.w > 0 {
-		limit = max(10, min(40, m.w-26))
-	}
-	if len(pts) > limit {
-		pts = pts[len(pts)-limit:]
-	}
-	n := len(pts)
-	focus, pauses, extF, extB, strain := make([]float64, n), make([]float64, n), make([]float64, n), make([]float64, n), make([]float64, n)
-	for i, p := range pts {
-		focus[i], pauses[i], extF[i], extB[i] = p.focus, p.pauses, p.extF, p.extB
-		strain[i] = p.pauses + p.extB // interruptions + needing longer breaks
-	}
-	row := func(label string, v []float64, st lipgloss.Style) string {
-		return m.sty.muted.Render(fmt.Sprintf("%-11s", label)) + st.Render(spark(v)) +
-			m.sty.muted.Render(fmt.Sprintf("  max %.0f", maxOf(v)))
-	}
-	lines := []string{
-		m.sty.text.Bold(true).Render(fmt.Sprintf("Focus trend · last %d focus sessions", n)),
-		row("Focus min", focus, m.sty.work),
-		row("Pauses", pauses, m.sty.accent),
-		row("+1m focus", extF, m.sty.short),
-		row("+1m break", extB, m.sty.long),
-		row("Strain", strain, m.sty.danger),
-	}
-	if n >= 4 {
-		avg := func(v []float64) float64 {
-			s := 0.0
-			for _, x := range v {
-				s += x
-			}
-			return s / float64(len(v))
-		}
-		a, b := avg(strain[:n/2]), avg(strain[n/2:])
-		trend := m.sty.muted.Render("→ strain steady")
-		switch {
-		case b > a+0.5:
-			trend = m.sty.danger.Render("↑ strain rising — consider longer breaks")
-		case b < a-0.5:
-			trend = m.sty.short.Render("↓ strain easing")
-		}
-		lines = append(lines, trend)
-	}
-	return strings.Join(lines, "\n")
-}
-
-func (m *Model) historyView() string {
-	var f, br int
-	for _, s := range m.stats {
-		f += s.FocusSecs
-		br += s.BreakSecs
-	}
-	var b strings.Builder
-	b.WriteString(m.sty.primary.Bold(true).Render("History") + "\n")
-	b.WriteString(m.sty.text.Render(fmt.Sprintf("Focus %s · Break %s · Total %s", fmtDur(f), fmtDur(br), fmtDur(f+br))) + "\n\n")
-	if len(m.stats) == 0 {
-		b.WriteString(m.sty.muted.Render("Nothing here yet."))
-	} else {
-		b.WriteString(m.tbl.View() + "\n\n" + m.graph())
-	}
-	b.WriteString("\n\n" + m.hint("↑/↓ select task · esc back"))
-	return lipgloss.NewStyle().Padding(1, 2).Render(b.String())
 }
 
 // ---------------------------------------------------------------- view
