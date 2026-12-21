@@ -9,7 +9,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod # your deps need a newer Go than 1.22, so read it from go.mod
@@ -25,7 +25,7 @@ jobs:
         target:
           [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
