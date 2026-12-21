@@ -14,8 +14,8 @@ archives:
 
 nfpms:
   - package_name: japt
-    homepage: https://github.com/YOUR_USER/japt
-    maintainer: Your Name <you@example.com>
+    homepage: https://github.com/ZieksQ/japt
+    maintainer: ZieksQ <hexisontyb@gmail.com>
     description: Just another pomodoro timer (TUI) with playlist and Obsidian integration
     license: MIT
     formats: [rpm, deb, archlinux]

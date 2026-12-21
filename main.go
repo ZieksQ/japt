@@ -16,7 +16,7 @@ import (
 	"japt/internal/wm"
 )
 
-const version = "dev"
+var version = "dev"
 
 const usage = `JAPT - just another pomodoro timer
 
