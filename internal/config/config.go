@@ -31,6 +31,23 @@ type Obsidian struct {
 	Vault string `toml:"vault"`
 }
 
+// Activity is the focused-window tracker (off by default).
+type Activity struct {
+	Enabled     bool              `toml:"enabled"`
+	Backend     string            `toml:"backend"`      // auto | niri | hyprland | sway | i3
+	TrackBreaks bool              `toml:"track_breaks"` // also record during breaks
+	MinSecs     int               `toml:"min_secs"`     // drop focus blips shorter than this
+	Ignore      []string          `toml:"ignore"`       // apps that are never recorded
+	Names       map[string]string `toml:"names"`        // app id -> display name
+}
+
+// History controls the history screen.
+type History struct {
+	Tab     string `toml:"tab"`      // all | tasks
+	Range   string `toml:"range"`    // today | 7d | month | all
+	TopApps int    `toml:"top_apps"` // apps listed before "+N more"
+}
+
 type Notifications struct {
 	Enabled bool `toml:"enabled"`
 }
@@ -68,6 +85,8 @@ type Config struct {
 	Sound         Sound         `toml:"sound"`
 	Notifications Notifications `toml:"notifications"`
 	Obsidian      Obsidian      `toml:"obsidian"`
+	Activity      Activity      `toml:"activity"`
+	History       History       `toml:"history"`
 	UI            UI            `toml:"ui"`
 	Theme         Theme         `toml:"theme"`
 }
@@ -77,6 +96,8 @@ func Default() Config {
 		Defaults:      Defaults{Work: 25, ShortBreak: 5, LongBreak: 15, Intervals: 3},
 		Sound:         Sound{Enabled: true, MusicMode: "next"},
 		Notifications: Notifications{Enabled: true},
+		Activity:      Activity{Backend: "auto", MinSecs: 3},
+		History:       History{Tab: "all", Range: "today", TopApps: 5},
 		UI: UI{
 			Clock: "big", ProgressBar: true, BarFilled: "█", BarEmpty: "░", Border: "rounded",
 			Labels: Labels{Work: "FOCUS", ShortBreak: "SHORT BREAK", LongBreak: "LONG BREAK"},
@@ -174,6 +195,27 @@ func (c *Config) normalize() {
 		c.Sound.MusicMode = "next"
 	}
 	c.Obsidian.Vault = expand(c.Obsidian.Vault)
+
+	c.Activity.Backend = strings.ToLower(strings.TrimSpace(c.Activity.Backend))
+	switch c.Activity.Backend {
+	case "niri", "hyprland", "sway", "i3":
+	default:
+		c.Activity.Backend = "auto"
+	}
+	atLeast(&c.Activity.MinSecs, 0, d.Activity.MinSecs)
+	atLeast(&c.History.TopApps, 1, d.History.TopApps)
+	c.History.Tab = strings.ToLower(strings.TrimSpace(c.History.Tab))
+	if c.History.Tab != "tasks" {
+		c.History.Tab = "all"
+	}
+	c.History.Range = strings.ToLower(strings.TrimSpace(c.History.Range))
+	switch c.History.Range {
+	case "7d", "month", "all":
+	case "week", "7":
+		c.History.Range = "7d"
+	default:
+		c.History.Range = "today"
+	}
 }
 
 // InitFiles writes example config.toml and colors.toml if they don't exist.
@@ -215,6 +257,23 @@ loop_alarm = false # true = alarm rings until you start the next focus/break
 
 [obsidian]
 vault = ""         # your Obsidian vault folder  (or: japt obsidian --vault-dir <dir>)
+
+[activity]
+# Track which app has focus while a timer runs, and show it in the history.
+# Needs a window manager with IPC: niri, Hyprland, sway or i3. Event driven, no polling.
+enabled = false    # (or: japt activity on)
+backend = "auto"   # "auto" picks whichever IPC is reachable | niri | hyprland | sway | i3
+track_breaks = false # also record during short/long breaks
+min_secs = 3       # ignore focus lasting less than this (alt-tab passing through); 0 = keep all
+ignore = []        # app ids never recorded, e.g. ["foot", "org.keepassxc.KeePassXC"]
+
+[activity.names]   # optional pretty names for the history (case-insensitive)
+# "org.mozilla.firefox" = "Firefox"
+
+[history]
+tab = "all"        # tab shown first: "all" | "tasks"
+range = "today"    # range of the "all" tab: "today" | "7d" | "month" | "all"
+top_apps = 5       # apps listed per app list before "+N more"
 
 [notifications]
 enabled = true     # desktop notification via notify-send

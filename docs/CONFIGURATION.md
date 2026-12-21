@@ -127,6 +127,54 @@ With a vault set, the menu gets three Obsidian actions:
 - Exported tasks are linked the same way, so finishing them ticks the line JAPT added.
 - JAPT only rewrites that single line (or appends one), keeps line endings and symlinks, and replaces the file atomically.
 
+## `[activity]`: focused apps
+
+Records which application has focus while the timer runs, so History can show where your time went. **Off by default.**
+
+```toml
+[activity]
+enabled = false      # or: japt activity on | off
+backend = "auto"     # auto | niri | hyprland | sway | i3
+track_breaks = false # also record during short/long breaks
+min_secs = 3         # ignore focus shorter than this; 0 = keep everything
+ignore = ["foot"]    # apps that are never recorded (case-insensitive)
+
+[activity.names]     # optional display names, applied in History
+"org.mozilla.firefox" = "Firefox"
+```
+
+How it works:
+
+```
+Compositor -> WM IPC -> focus changed -> JAPT -> database
+```
+
+- When a focus phase **starts** (or resumes after a pause) JAPT looks at what IPC is available right then and uses it. `auto` tries niri, Hyprland, sway, then i3 and takes the first whose socket really answers, so a stale `$SWAYSOCK` is skipped. Set `backend` to force one.
+- It is **event driven**: the compositor tells JAPT when the focus changes. Nothing is polled. Every change closes the previous app's interval and opens the next one, so each row in the database is an exact span of time.
+- Recording runs only while the timer is **running**. Pausing, finishing a phase, leaving the timer or quitting closes the open interval. Breaks are skipped unless `track_breaks = true`.
+- The timer screen shows a dim line such as `⌖ niri · firefox`. If no supported IPC is found it says so and the timer works as usual.
+- `min_secs` drops flicks of focus (alt-tabbing past a window). Dropped time is not given to another app.
+- Only the app id / class is stored, never window titles.
+- An interval is saved every few seconds while the timer runs, so a crash loses almost nothing.
+
+| Window manager | IPC used | Found through |
+|---|---|---|
+| niri | event stream | `$NIRI_SOCKET` |
+| Hyprland | `.socket2.sock` events | `$HYPRLAND_INSTANCE_SIGNATURE` |
+| sway | i3-compatible IPC | `$SWAYSOCK` |
+| i3 | i3 IPC | `$I3SOCK`, else `i3 --get-socketpath` |
+
+`japt activity` prints whether tracking is on and which IPC it would use right now.
+
+## `[history]`
+
+```toml
+[history]
+tab = "all"       # tab shown first: "all" | "tasks"
+range = "today"   # range of the All tab: "today" | "7d" | "month" | "all"
+top_apps = 5      # apps listed before "+N more"
+```
+
 ## `[notifications]`
 
 ```toml
@@ -205,7 +253,21 @@ output_path = "~/.config/japt/colors.toml"
 
 Placeholder names differ slightly between matugen versions; check `matugen --help` and its docs if one fails. The same approach works for pywal or any tool that can write a flat TOML file.
 
-## History graphs
+## History
+
+Press `h` in the menu. `tab` switches between two views.
+
+**All** covers every task. `←` / `→` switch the range: today, 7 days, this month, all time. It shows focus, break and pomodoros, how many days you worked, and averages:
+
+- *per day* is total focus divided by every calendar day in the range (idle days count);
+- *per active day* only counts days with focus;
+- *per week* appears for ranges of 7+ days and *per month* for 28+ days, as the rate over the range.
+
+Below that is a focus-per-day sparkline and the **Focused apps** list for the range: time, share and a bar, top `top_apps` and a "+N more" line.
+
+**Tasks** is the per-task table with the graphs below. The **Focused apps** list under it follows the selected task (all time).
+
+### Graphs
 
 Per task, JAPT shows sparklines for the last 40 focus sessions:
 
@@ -223,4 +285,4 @@ Per task, JAPT shows sparklines for the last 40 focus sessions:
 | Obsidian picker | type to filter, `↑/↓` move, `tab` mark, `ctrl+a` mark all, `enter` confirm, `esc` cancel |
 | Timer | `space` pause/resume, `+` add 1 min, `s` skip phase, `d` x2 finish task, `esc` back to menu (progress is saved) |
 | Timer, music | `[` previous, `]` next, `a` pause/play music, `m` mute, `l` loop/random/next |
-| History | `↑/↓` select task, `esc` back |
+| History | `tab` All / Tasks, `←/→` range (All tab), `↑/↓` select task (Tasks tab), `esc` back |

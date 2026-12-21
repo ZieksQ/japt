@@ -23,12 +23,30 @@ func SetKey(section, key, value string) error {
 	return os.WriteFile(Path(), []byte(setKey(src, section, key, value)), 0o644)
 }
 
+// SetBool sets `key = true|false` inside [section], like SetKey.
+func SetBool(section, key string, value bool) error {
+	if err := os.MkdirAll(ConfigDir(), 0o755); err != nil {
+		return err
+	}
+	src := DefaultConfig
+	if data, err := os.ReadFile(Path()); err == nil {
+		src = string(data)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return os.WriteFile(Path(), []byte(setLiteral(src, section, key, strconv.FormatBool(value))), 0o644)
+}
+
 func setKey(src, section, key, value string) string {
+	return setLiteral(src, section, key, strconv.Quote(value))
+}
+
+// setLiteral is setKey with the value already written as TOML.
+func setLiteral(src, section, key, q string) string {
 	eol := "\n"
 	if strings.Contains(src, "\r\n") {
 		eol = "\r\n"
 	}
-	q := strconv.Quote(value)
 	header := "[" + section + "]"
 	keyRe := regexp.MustCompile(`^(\s*` + regexp.QuoteMeta(key) + `\s*=\s*)("(?:[^"\\]|\\.)*"|'[^']*'|[^#\r\n]*?)(\s*(?:#.*)?)$`)
 

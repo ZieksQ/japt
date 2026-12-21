@@ -13,6 +13,7 @@ import (
 	"japt/internal/sound"
 	"japt/internal/store"
 	"japt/internal/ui"
+	"japt/internal/wm"
 )
 
 const version = "dev"
@@ -26,6 +27,8 @@ Usage:
   japt music --reset             forget the music setting
   japt sound-dir [dir]           show or set the sound directory (alarm.* and music.* inside)
   japt sound-dir --reset         forget the sound directory
+  japt activity                  show app tracking: on/off and the window manager IPC found
+  japt activity on|off           turn tracking of the focused app on or off
   japt obsidian                  show the Obsidian vault
   japt obsidian --vault-dir <dir>  set the Obsidian vault
   japt obsidian --reset          forget the vault
@@ -61,6 +64,9 @@ func main() {
 		case "music":
 			exitOn(musicCmd(cfg, os.Args[2:]))
 			return
+		case "activity":
+			exitOn(activityCmd(cfg, os.Args[2:]))
+			return
 		case "obsidian":
 			exitOn(obsidianCmd(cfg, os.Args[2:]))
 			return
@@ -88,8 +94,10 @@ func main() {
 	snd := sound.New(config.CacheDir(), cfg.Sound.Enabled)
 	snd.Music.Set(sound.ResolveMusic(cfg.Sound.Music, dir), sound.ParseMode(cfg.Sound.MusicMode))
 
-	p := tea.NewProgram(ui.New(cfg, db, snd, alarm), tea.WithAltScreen())
+	model := ui.New(cfg, db, snd, alarm)
+	p := tea.NewProgram(model, tea.WithAltScreen())
 	_, err = p.Run()
+	model.Close()
 	snd.Music.Stop()
 	snd.StopAlarm()
 	exitOn(err)
@@ -235,4 +243,30 @@ func exitOn(err error) {
 		fmt.Fprintln(os.Stderr, "japt:", err)
 		os.Exit(1)
 	}
+}
+
+func activityCmd(cfg config.Config, args []string) error {
+	if len(args) > 0 {
+		switch args[0] {
+		case "on", "off":
+			if err := config.SetBool("activity", "enabled", args[0] == "on"); err != nil {
+				return err
+			}
+			fmt.Println("app tracking turned", args[0])
+			cfg.Activity.Enabled = args[0] == "on"
+		default:
+			return fmt.Errorf("unknown option %q (try: japt activity on|off)", args[0])
+		}
+	}
+	if cfg.Activity.Enabled {
+		fmt.Println("app tracking: on (backend =", cfg.Activity.Backend+")")
+	} else {
+		fmt.Println("app tracking: off (japt activity on)")
+	}
+	if b, err := wm.Detect(cfg.Activity.Backend); err != nil {
+		fmt.Println("window manager IPC:", err)
+	} else {
+		fmt.Println("window manager IPC:", b.Name())
+	}
+	return nil
 }

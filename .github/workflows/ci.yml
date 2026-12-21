@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod # your deps need a newer Go than 1.22, so read it from go.mod
+      - run: go mod download
+      - run: test -z "$(gofmt -l .)"
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  build: # makes sure every release target still compiles
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+          [linux/amd64, linux/arm64, darwin/amd64, darwin/arm64, windows/amd64]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          GOOS=${{ matrix.target == 'x' && 'x' || '' }}$(echo ${{ matrix.target }} | cut -d/ -f1) \
+          GOARCH=$(echo ${{ matrix.target }} | cut -d/ -f2) \
+          go build -o /dev/null .
