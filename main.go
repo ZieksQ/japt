@@ -66,7 +66,7 @@ func main() {
 			return
 		case "activity":
 			exitOn(activityCmd(cfg, os.Args[2:]))
-			return 
+			return
 		case "obsidian":
 			exitOn(obsidianCmd(cfg, os.Args[2:]))
 			return
