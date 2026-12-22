@@ -14,6 +14,7 @@ type styles struct {
 	text, muted, primary, accent, danger lipgloss.Style
 	work, short, long                    lipgloss.Style
 	box                                  lipgloss.Style
+	border                               lipgloss.Border
 	borderColor                          lipgloss.Color
 }
 
@@ -33,12 +34,23 @@ func newStyles(c config.Config) styles {
 	default:
 		b = lipgloss.RoundedBorder()
 	}
+	bc := lipgloss.Color(th.Border)
 	return styles{
 		text: fg(th.Text), muted: fg(th.Muted), primary: fg(th.Primary),
 		accent: fg(th.Accent), danger: fg(th.Danger),
 		work: fg(th.Work), short: fg(th.ShortBreak), long: fg(th.LongBreak),
-		box: lipgloss.NewStyle().Border(b).BorderForeground(lipgloss.Color(th.Border)).Padding(1, 4),
+		border:      b,
+		borderColor: bc,
+		box:         lipgloss.NewStyle().Border(b).BorderForeground(bc).Padding(1, 4),
 	}
+}
+
+func (s styles) timerBox(ph string, running bool) lipgloss.Style {
+	bc := s.borderColor
+	if running {
+		bc = lipgloss.Color(fmt.Sprint(s.phase(ph).GetForeground()))
+	}
+	return lipgloss.NewStyle().Border(s.border).BorderForeground(bc).Padding(1, 5)
 }
 
 func (s styles) phase(ph string) lipgloss.Style {

@@ -109,6 +109,7 @@ The built-in chime is original and dedicated to the public domain (CC0). Free CC
 ```toml
 [obsidian]
 vault = "~/Documents/MyVault"
+export_prompt = true # prompt for filename on export (false = create <Task>.md directly)
 ```
 
 or `japt obsidian --vault-dir ~/Documents/MyVault` (shows how many open tasks it found). `japt obsidian` prints the current vault, `japt obsidian --reset` clears it.
@@ -173,6 +174,7 @@ Compositor -> WM IPC -> focus changed -> JAPT -> database
 tab = "all"       # tab shown first: "all" | "tasks"
 range = "today"   # range of the All tab: "today" | "7d" | "month" | "all"
 top_apps = 5      # apps listed before "+N more"
+todo_display = "unchecked" # tasks table todo column: "unchecked" | "ratio"
 ```
 
 ## `[notifications]`
@@ -285,4 +287,5 @@ Per task, JAPT shows sparklines for the last 40 focus sessions:
 | Obsidian picker | type to filter, `↑/↓` move, `tab` mark, `ctrl+a` mark all, `enter` confirm, `esc` cancel |
 | Timer | `space` pause/resume, `+` add 1 min, `s` skip phase, `d` x2 finish task, `esc` back to menu (progress is saved) |
 | Timer, music | `[` previous, `]` next, `a` pause/play music, `m` mute, `l` loop/random/next |
-| History | `tab` All / Tasks, `←/→` range (All tab), `↑/↓` select task (Tasks tab), `esc` back |
+| History | `tab` All / Tasks, `←/→` range (All tab), `↑/→` select task (Tasks tab), `esc` back |
+| Global | `/` show commands for current page, `c` toggle bottom command hints |

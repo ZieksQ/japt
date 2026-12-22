@@ -191,13 +191,15 @@ func (m *Model) pickView() string {
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString("\n")
-	if p.kind == pickImport {
-		b.WriteString(m.hint("↑/↓ move · tab select · ctrl+a all · enter import · esc cancel"))
-	} else {
-		b.WriteString(m.hint("↑/↓ move · enter add the task as a new last line · esc cancel"))
+	if m.cfg.UI.ShowCommands {
+		b.WriteString("\n")
+		if p.kind == pickImport {
+			b.WriteString(m.hint("↑/↓ move · tab select · ctrl+a all · enter import · esc cancel"))
+		} else {
+			b.WriteString(m.hint("↑/↓ move · enter add the task as a new last line · esc cancel"))
+		}
 	}
-	return m.center(m.sty.box.Render(b.String()))
+	return m.renderBox(m.sty.box, b.String())
 }
 
 // ---------------------------------------------------------------- obsidian flows
@@ -205,12 +207,7 @@ func (m *Model) pickView() string {
 const noVaultMsg = "No Obsidian vault set — run: japt obsidian --vault-dir <dir>"
 
 type scanDoneMsg struct {
-	items []obsidian.Item
-	err   error
-}
-
-type filesDoneMsg struct {
-	files []string
+	notes []obsidian.NoteInfo
 	err   error
 }
 
@@ -222,8 +219,8 @@ func (m *Model) startImport() (tea.Model, tea.Cmd) {
 	}
 	m.msg = "Scanning vault…"
 	return m, func() tea.Msg {
-		it, err := obsidian.Scan(vault)
-		return scanDoneMsg{it, err}
+		notes, err := obsidian.ScanNotes(vault)
+		return scanDoneMsg{notes, err}
 	}
 }
 
@@ -236,29 +233,37 @@ func (m *Model) onScanDone(msg scanDoneMsg) (tea.Model, tea.Cmd) {
 		m.msg = "Obsidian: " + msg.err.Error()
 		return m, nil
 	}
-	// hide what is already imported (same note + same text)
+	// hide notes that are already linked to an active task
 	have := map[string]bool{}
 	if ls, err := m.db.ActiveLinks(); err == nil {
 		for _, l := range ls {
-			have[l.Path+"\x00"+l.Raw] = true
+			have[l.Path] = true
 		}
 	}
-	m.vaultItems = m.vaultItems[:0]
+	m.vaultNotes = m.vaultNotes[:0]
 	var items []pickItem
-	for _, it := range msg.items {
-		if have[it.Path+"\x00"+it.Raw] {
+	for _, n := range msg.itemsOrEmpty(msg.notes) {
+		if have[n.Path] {
 			continue
 		}
-		m.vaultItems = append(m.vaultItems, it)
-		items = append(items, pickItem{it.Name(), strings.TrimSuffix(it.Rel(m.cfg.Obsidian.Vault), ".md")})
+		m.vaultNotes = append(m.vaultNotes, n)
+		detail := fmt.Sprintf("%d open · %d done", n.Open, n.Done)
+		if n.Open == 0 && n.Done == 0 {
+			detail = "no checkboxes"
+		}
+		items = append(items, pickItem{n.Title, detail})
 	}
 	if len(items) == 0 {
-		m.msg = "No open tasks (- [ ]) found in the vault"
+		m.msg = "No unlinked notes (.md) found in the vault"
 		return m, nil
 	}
-	p, cmd := m.newPicker(pickImport, "Import from Obsidian", items, true)
+	p, cmd := m.newPicker(pickImport, "Import note from Obsidian", items, true)
 	m.pk, m.sc = p, scPick
 	return m, cmd
+}
+
+func (msg scanDoneMsg) itemsOrEmpty(notes []obsidian.NoteInfo) []obsidian.NoteInfo {
+	return notes
 }
 
 func (m *Model) startExport() (tea.Model, tea.Cmd) {
@@ -272,36 +277,81 @@ func (m *Model) startExport() (tea.Model, tea.Cmd) {
 	}
 	t := m.tasks[m.cursor]
 	if _, linked := m.db.GetLink(t.ID); linked {
-		m.msg = "This task is already linked to an Obsidian checkbox"
+		m.msg = "This task is already linked to an Obsidian note"
 		return m, nil
 	}
 	m.exportTask = t
-	return m, func() tea.Msg {
-		f, err := obsidian.Files(vault)
-		return filesDoneMsg{f, err}
+	defName := obsidian.SanitizeFilename(t.Name)
+	if !m.cfg.Obsidian.ExportPrompt {
+		m.doExport(defName)
+		return m, nil
 	}
+	ti := textinput.New()
+	ti.Prompt = "› "
+	ti.Placeholder = defName
+	ti.SetValue(defName)
+	ti.CursorEnd()
+	ti.CharLimit = 120
+	ti.Width = 44
+	ti.PromptStyle = m.sty.primary
+	ti.TextStyle = m.sty.text
+	ti.PlaceholderStyle = m.sty.muted
+	ti.Cursor.Style = m.sty.primary
+	m.exportInput = ti
+	m.exportPrompt = true
+	m.msg = ""
+	return m, m.exportInput.Focus()
 }
 
-func (m *Model) onFilesDone(msg filesDoneMsg) (tea.Model, tea.Cmd) {
-	if m.sc != scMenu {
+func (m *Model) exportKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch k.String() {
+	case "esc":
+		m.exportPrompt = false
+		m.msg = ""
+		return m, nil
+	case "enter":
+		name := strings.TrimSpace(m.exportInput.Value())
+		if name == "" {
+			name = obsidian.SanitizeFilename(m.exportTask.Name)
+		}
+		m.exportPrompt = false
+		m.doExport(name)
 		return m, nil
 	}
-	if msg.err != nil {
-		m.msg = "Obsidian: " + msg.err.Error()
-		return m, nil
-	}
-	if len(msg.files) == 0 {
-		m.msg = "No notes (.md) found in the vault"
-		return m, nil
-	}
-	m.vaultFiles = msg.files
-	items := make([]pickItem, len(msg.files))
-	for i, f := range msg.files {
-		items[i] = pickItem{label: strings.TrimSuffix(f, ".md")}
-	}
-	p, cmd := m.newPicker(pickExport, "Add “"+trunc(m.exportTask.Name, 30)+"” to a note", items, false)
-	m.pk, m.sc = p, scPick
+	var cmd tea.Cmd
+	m.exportInput, cmd = m.exportInput.Update(k)
 	return m, cmd
+}
+
+func (m *Model) exportView() string {
+	var b strings.Builder
+	b.WriteString(m.sty.primary.Bold(true).Render("Export to Obsidian") + "\n\n")
+	b.WriteString(m.sty.muted.Render("Task: ") + m.sty.text.Render(trunc(m.exportTask.Name, 44)) + "\n\n")
+	b.WriteString(m.sty.muted.Render("New note filename (.md):") + "\n")
+	b.WriteString(m.exportInput.View())
+	if m.cfg.UI.ShowCommands {
+		b.WriteString("\n\n" + m.hint("enter create note · esc cancel"))
+	}
+	return m.renderBox(m.sty.box, b.String())
+}
+
+func (m *Model) doExport(rel string) {
+	todos, _ := m.db.TodosFor(m.exportTask.ID)
+	cbs := make([]obsidian.Checkbox, len(todos))
+	for i, td := range todos {
+		cbs[i] = obsidian.Checkbox{Text: td.Title, Done: td.Done}
+	}
+	path, err := obsidian.CreateNote(m.cfg.Obsidian.Vault, rel, m.exportTask.Status, cbs)
+	if err != nil {
+		m.msg = "Export failed: " + err.Error()
+		return
+	}
+	_ = m.db.SetLink(m.exportTask.ID, path, 0, "")
+	m.reloadTasks()
+	if !strings.HasSuffix(strings.ToLower(rel), ".md") {
+		rel += ".md"
+	}
+	m.msg = "Exported to " + rel + " — status & todos linked"
 }
 
 func (m *Model) pickConfirm() (tea.Model, tea.Cmd) {
@@ -309,20 +359,6 @@ func (m *Model) pickConfirm() (tea.Model, tea.Cmd) {
 	if len(p.shown) == 0 {
 		return m, nil
 	}
-	if p.kind == pickExport {
-		rel := m.vaultFiles[p.shown[p.cur]]
-		it, err := obsidian.Append(m.cfg.Obsidian.Vault, rel, m.exportTask.Name)
-		m.closePicker()
-		if err != nil {
-			m.msg = "Export failed: " + err.Error()
-			return m, nil
-		}
-		_ = m.db.SetLink(m.exportTask.ID, it.Path, it.Line, it.Raw)
-		m.reloadTasks()
-		m.msg = "Added to " + rel + " — it will be ticked there when the task is done"
-		return m, nil
-	}
-
 	var idxs []int
 	for i := range p.sel {
 		idxs = append(idxs, i)
@@ -335,8 +371,8 @@ func (m *Model) pickConfirm() (tea.Model, tea.Cmd) {
 	var first int64
 	n := 0
 	for _, i := range idxs {
-		it := m.vaultItems[i]
-		name, err := m.db.UniqueName(it.Name(), false)
+		note := m.vaultNotes[i]
+		name, err := m.db.UniqueName(note.Title, false)
 		if err != nil {
 			continue
 		}
@@ -345,7 +381,12 @@ func (m *Model) pickConfirm() (tea.Model, tea.Cmd) {
 		if err != nil {
 			continue
 		}
-		_ = m.db.SetLink(id, it.Path, it.Line, it.Raw)
+		if cbs, err := obsidian.ReadCheckboxes(note.Path); err == nil {
+			for _, cb := range cbs {
+				_, _ = m.db.AddTodo(id, cb.Text, cb.Done)
+			}
+		}
+		_ = m.db.SetLink(id, note.Path, 0, "")
 		if first == 0 {
 			first = id
 		}

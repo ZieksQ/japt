@@ -259,6 +259,276 @@ func Append(vault, rel, text string) (Item, error) {
 	return Item{Path: path, Line: line, Raw: text}, nil
 }
 
+// Checkbox is one `- [ ]` or `- [x]` item inside a note.
+type Checkbox struct {
+	Text string
+	Done bool
+}
+
+// NoteInfo summarizes a markdown note in the vault.
+type NoteInfo struct {
+	Path  string
+	Rel   string
+	Title string
+	Open  int
+	Done  int
+}
+
+// ScanNotes lists all markdown notes in the vault (newest first) with checkbox counts.
+func ScanNotes(vault string) ([]NoteInfo, error) {
+	vault, _ = filepath.Abs(vault)
+	rels, err := Files(vault)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]NoteInfo, 0, len(rels))
+	for _, rel := range rels {
+		p := filepath.Join(vault, rel)
+		cbs, err := ReadCheckboxes(p)
+		if err != nil {
+			continue
+		}
+		var open, done int
+		for _, cb := range cbs {
+			if cb.Done {
+				done++
+			} else {
+				open++
+			}
+		}
+		title := strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel))
+		out = append(out, NoteInfo{
+			Path:  p,
+			Rel:   rel,
+			Title: title,
+			Open:  open,
+			Done:  done,
+		})
+	}
+	return out, nil
+}
+
+// ReadCheckboxes reads all `- [ ]` and `- [x]` items from a note in order.
+func ReadCheckboxes(path string) ([]Checkbox, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []Checkbox
+	for _, l := range strings.Split(string(data), "\n") {
+		l = strings.TrimSuffix(l, "\r")
+		if m := openRe.FindStringSubmatch(l); m != nil {
+			out = append(out, Checkbox{Text: CleanName(m[3]), Done: false})
+		} else if m := closedRe.FindStringSubmatch(l); m != nil {
+			out = append(out, Checkbox{Text: CleanName(m[3]), Done: true})
+		}
+	}
+	return out, nil
+}
+
+// SanitizeFilename turns a task title into a safe .md filename.
+func SanitizeFilename(name string) string {
+	replacer := strings.NewReplacer(
+		"/", "-", "\\", "-", ":", "-", "*", "-",
+		"?", "", "\"", "", "<", "", ">", "", "|", "-",
+	)
+	s := replacer.Replace(name)
+	s = strings.TrimSpace(spacesRe.ReplaceAllString(s, " "))
+	s = strings.Trim(s, ".")
+	if s == "" {
+		s = "Task"
+	}
+	if !strings.EqualFold(filepath.Ext(s), ".md") {
+		s += ".md"
+	}
+	return s
+}
+
+// CreateNote creates a new markdown note in the vault with YAML frontmatter
+// status and the task's todo checkboxes (without duplicating the file title as a heading).
+func CreateNote(vault, relPath, status string, todos []Checkbox) (string, error) {
+	relPath = strings.TrimSpace(relPath)
+	if relPath == "" {
+		return "", errors.New("empty filename")
+	}
+	if !strings.EqualFold(filepath.Ext(relPath), ".md") {
+		relPath += ".md"
+	}
+	vault, _ = filepath.Abs(vault)
+	path := filepath.Join(vault, relPath)
+	if r, err := filepath.Rel(vault, path); err != nil || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", errors.New("note is outside the vault")
+	}
+	if _, err := os.Stat(path); err == nil {
+		return "", fmt.Errorf("note already exists: %s", relPath)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return "", err
+	}
+	if status == "" {
+		status = "active"
+	}
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.WriteString("status: " + status + "\n")
+	b.WriteString("---\n")
+	if len(todos) > 0 {
+		b.WriteString("\n")
+		for _, td := range todos {
+			box := "[ ]"
+			if td.Done {
+				box = "[x]"
+			}
+			b.WriteString("- " + box + " " + strings.TrimSpace(td.Text) + "\n")
+		}
+	}
+	if err := writeFile(path, []byte(b.String())); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// NoteMeta holds YAML frontmatter metadata written when a linked task is finished.
+type NoteMeta struct {
+	Status          string
+	FocusTime       string
+	BreakTime       string
+	TotalTime       string
+	Pomodoros       int
+	Pauses          int
+	FocusExtensions int
+	BreakExtensions int
+	UncheckedTodos  int
+}
+
+// SetFrontmatterStatus updates (or adds) `status: <status>` in the note's YAML frontmatter.
+func SetFrontmatterStatus(path, status string) error {
+	return SetFrontmatterMeta(path, NoteMeta{Status: status})
+}
+
+// SetFrontmatterMeta updates (or adds) status and completion metadata in the note's YAML frontmatter.
+// Time and constraint fields are only written when meta.Status == "done".
+func SetFrontmatterMeta(path string, meta NoteMeta) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	eol := "\n"
+	if bytes.Contains(data, []byte("\r\n")) {
+		eol = "\r\n"
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+
+	pairs := []struct{ k, v string }{
+		{"status", meta.Status},
+	}
+	if meta.Status == "done" {
+		pairs = append(pairs,
+			struct{ k, v string }{"focus_time", meta.FocusTime},
+			struct{ k, v string }{"break_time", meta.BreakTime},
+			struct{ k, v string }{"total_time", meta.TotalTime},
+			struct{ k, v string }{"pomodoros", strconv.Itoa(meta.Pomodoros)},
+			struct{ k, v string }{"pauses", strconv.Itoa(meta.Pauses)},
+			struct{ k, v string }{"focus_extensions", strconv.Itoa(meta.FocusExtensions)},
+			struct{ k, v string }{"break_extensions", strconv.Itoa(meta.BreakExtensions)},
+			struct{ k, v string }{"unchecked_todos", strconv.Itoa(meta.UncheckedTodos)},
+		)
+	}
+
+	if len(lines) > 0 && strings.TrimSpace(lines[0]) == "---" {
+		endIdx := -1
+		for i := 1; i < len(lines); i++ {
+			if strings.TrimSpace(lines[i]) == "---" {
+				endIdx = i
+				break
+			}
+		}
+		if endIdx > 0 {
+			for _, kv := range pairs {
+				updated := false
+				for i := 1; i < endIdx; i++ {
+					if strings.HasPrefix(strings.TrimSpace(lines[i]), kv.k+":") {
+						lines[i] = kv.k + ": " + kv.v
+						updated = true
+						break
+					}
+				}
+				if !updated {
+					lines = append(lines[:endIdx], append([]string{kv.k + ": " + kv.v}, lines[endIdx:]...)...)
+					endIdx++
+				}
+			}
+			return writeFile(path, []byte(strings.Join(lines, eol)))
+		}
+	}
+
+	var fm strings.Builder
+	fm.WriteString("---" + eol)
+	for _, kv := range pairs {
+		fm.WriteString(kv.k + ": " + kv.v + eol)
+	}
+	fm.WriteString("---" + eol + eol)
+	return writeFile(path, []byte(fm.String()+string(data)))
+}
+
+// SyncNoteCheckboxes updates the note's checkbox list to match todos while
+// preserving frontmatter, headings, and surrounding text.
+func SyncNoteCheckboxes(path string, todos []Checkbox) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	eol := "\n"
+	if bytes.Contains(data, []byte("\r\n")) {
+		eol = "\r\n"
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(text, "\n")
+
+	var kept []string
+	insertAt := -1
+	for _, l := range lines {
+		if openRe.MatchString(l) || closedRe.MatchString(l) {
+			if insertAt < 0 {
+				insertAt = len(kept)
+			}
+			continue
+		}
+		kept = append(kept, l)
+	}
+
+	cbLines := make([]string, len(todos))
+	for i, td := range todos {
+		box := "[ ]"
+		if td.Done {
+			box = "[x]"
+		}
+		cbLines[i] = "- " + box + " " + strings.TrimSpace(td.Text)
+	}
+
+	var outLines []string
+	if insertAt >= 0 {
+		outLines = append(outLines, kept[:insertAt]...)
+		outLines = append(outLines, cbLines...)
+		outLines = append(outLines, kept[insertAt:]...)
+	} else {
+		outLines = append(outLines, kept...)
+		if len(cbLines) > 0 {
+			for len(outLines) > 0 && outLines[len(outLines)-1] == "" {
+				outLines = outLines[:len(outLines)-1]
+			}
+			if len(outLines) > 0 {
+				outLines = append(outLines, "")
+			}
+			outLines = append(outLines, cbLines...)
+			outLines = append(outLines, "")
+		}
+	}
+
+	return writeFile(path, []byte(strings.Join(outLines, eol)))
+}
+
 // Check turns `- [ ] raw` into `- [x] raw`. It tries the remembered line first,
 // then searches the file, so edits above the task don't break the link. A task
 // that is already ticked counts as success.

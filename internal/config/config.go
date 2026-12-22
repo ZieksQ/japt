@@ -28,7 +28,8 @@ type Sound struct {
 }
 
 type Obsidian struct {
-	Vault string `toml:"vault"`
+	Vault        string `toml:"vault"`
+	ExportPrompt bool   `toml:"export_prompt"` // prompt for filename on export (false = create <Task>.md directly)
 }
 
 // Activity is the focused-window tracker (off by default).
@@ -43,9 +44,10 @@ type Activity struct {
 
 // History controls the history screen.
 type History struct {
-	Tab     string `toml:"tab"`      // all | tasks
-	Range   string `toml:"range"`    // today | 7d | month | all
-	TopApps int    `toml:"top_apps"` // apps listed before "+N more"
+	Tab         string `toml:"tab"`          // all | tasks
+	Range       string `toml:"range"`        // today | 7d | month | all
+	TopApps     int    `toml:"top_apps"`     // apps listed before "+N more"
+	TodoDisplay string `toml:"todo_display"` // unchecked | ratio
 }
 
 type Notifications struct {
@@ -59,12 +61,13 @@ type Labels struct {
 }
 
 type UI struct {
-	Clock       string `toml:"clock"` // "big" | "plain"
-	ProgressBar bool   `toml:"progress_bar"`
-	BarFilled   string `toml:"bar_filled"`
-	BarEmpty    string `toml:"bar_empty"`
-	Border      string `toml:"border"` // rounded | normal | thick | double | hidden
-	Labels      Labels `toml:"labels"`
+	Clock        string `toml:"clock"` // "big" | "plain"
+	ProgressBar  bool   `toml:"progress_bar"`
+	BarFilled    string `toml:"bar_filled"`
+	BarEmpty     string `toml:"bar_empty"`
+	Border       string `toml:"border"` // rounded | normal | thick | double | hidden
+	ShowCommands bool   `toml:"show_commands"`
+	Labels       Labels `toml:"labels"`
 }
 
 type Theme struct {
@@ -96,10 +99,11 @@ func Default() Config {
 		Defaults:      Defaults{Work: 25, ShortBreak: 5, LongBreak: 15, Intervals: 3},
 		Sound:         Sound{Enabled: true, MusicMode: "next"},
 		Notifications: Notifications{Enabled: true},
+		Obsidian:      Obsidian{ExportPrompt: true},
 		Activity:      Activity{Backend: "auto", MinSecs: 3},
-		History:       History{Tab: "all", Range: "today", TopApps: 5},
+		History:       History{Tab: "all", Range: "today", TopApps: 5, TodoDisplay: "unchecked"},
 		UI: UI{
-			Clock: "big", ProgressBar: true, BarFilled: "█", BarEmpty: "░", Border: "rounded",
+			Clock: "big", ProgressBar: true, BarFilled: "█", BarEmpty: "░", Border: "rounded", ShowCommands: true,
 			Labels: Labels{Work: "FOCUS", ShortBreak: "SHORT BREAK", LongBreak: "LONG BREAK"},
 		},
 		Theme: Theme{
@@ -216,6 +220,10 @@ func (c *Config) normalize() {
 	default:
 		c.History.Range = "today"
 	}
+	c.History.TodoDisplay = strings.ToLower(strings.TrimSpace(c.History.TodoDisplay))
+	if c.History.TodoDisplay != "ratio" {
+		c.History.TodoDisplay = "unchecked"
+	}
 }
 
 // InitFiles writes example config.toml and colors.toml if they don't exist.
@@ -257,6 +265,7 @@ loop_alarm = false # true = alarm rings until you start the next focus/break
 
 [obsidian]
 vault = ""         # your Obsidian vault folder  (or: japt obsidian --vault-dir <dir>)
+export_prompt = true # prompt for filename on export (false = create <Task>.md directly)
 
 [activity]
 # Track which app has focus while a timer runs, and show it in the history.
@@ -274,6 +283,7 @@ ignore = []        # app ids never recorded, e.g. ["foot", "org.keepassxc.KeePas
 tab = "all"        # tab shown first: "all" | "tasks"
 range = "today"    # range of the "all" tab: "today" | "7d" | "month" | "all"
 top_apps = 5       # apps listed per app list before "+N more"
+todo_display = "unchecked" # tasks table todo column: "unchecked" | "ratio"
 
 [notifications]
 enabled = true     # desktop notification via notify-send
@@ -284,6 +294,7 @@ progress_bar = true
 bar_filled = "█"
 bar_empty = "░"
 border = "rounded" # rounded | normal | thick | double | hidden
+show_commands = true # show bottom keybinding hints (toggle in-app with c or /)
 
 [ui.labels]
 work = "FOCUS"
