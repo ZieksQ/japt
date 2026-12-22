@@ -29,16 +29,28 @@ type Task struct {
 }
 
 type TaskStat struct {
+	ID             int64
+	Name           string
+	Status         string
+	CreatedAt      time.Time
+	FocusSecs      int
+	BreakSecs      int
+	Pomodoros      int
+	FocusExt       int
+	BreakExt       int
+	Pauses         int
+	TodosTotal     int
+	TodosUnchecked int
+}
+
+type Todo struct {
 	ID        int64
-	Name      string
-	Status    string
+	TaskID    int64
+	Title     string
+	Done      bool
+	Position  int
 	CreatedAt time.Time
-	FocusSecs int
-	BreakSecs int
-	Pomodoros int
-	FocusExt  int
-	BreakExt  int
-	Pauses    int
+	UpdatedAt time.Time
 }
 
 type Session struct {
@@ -91,6 +103,16 @@ CREATE TABLE IF NOT EXISTS task_links (
   task_id INTEGER PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
   path TEXT NOT NULL, line INTEGER NOT NULL, raw TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS todos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  done INTEGER NOT NULL DEFAULT 0,
+  position INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_todos_task ON todos(task_id, position, id);
 `
 
 func Open(path string) (*Store, error) {
@@ -276,33 +298,114 @@ func (s *Store) SessionsFor(taskID int64) ([]Session, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) History() ([]TaskStat, error) {
-	rows, err := s.db.Query(`
+const historyQuery = `
 SELECT t.id, t.name, t.status, t.created_at,
   COALESCE(SUM(CASE WHEN s.type='work'  THEN s.actual_secs END),0),
   COALESCE(SUM(CASE WHEN s.type!='work' THEN s.actual_secs END),0),
   COUNT(CASE WHEN s.type='work' AND s.outcome='completed' THEN 1 END),
   COALESCE(SUM(CASE WHEN s.type='work'  THEN s.extensions END),0),
   COALESCE(SUM(CASE WHEN s.type!='work' THEN s.extensions END),0),
-  COALESCE(SUM(s.pauses),0)
-FROM tasks t LEFT JOIN sessions s ON s.task_id=t.id
-GROUP BY t.id ORDER BY t.id DESC`)
+  COALESCE(SUM(s.pauses),0),
+  (SELECT COUNT(*) FROM todos td WHERE td.task_id=t.id),
+  (SELECT COUNT(*) FROM todos td WHERE td.task_id=t.id AND td.done=0)
+FROM tasks t LEFT JOIN sessions s ON s.task_id=t.id`
+
+func scanTaskStat(r scanner) (TaskStat, error) {
+	var x TaskStat
+	var created int64
+	if err := r.Scan(&x.ID, &x.Name, &x.Status, &created, &x.FocusSecs, &x.BreakSecs,
+		&x.Pomodoros, &x.FocusExt, &x.BreakExt, &x.Pauses, &x.TodosTotal, &x.TodosUnchecked); err != nil {
+		return TaskStat{}, err
+	}
+	x.CreatedAt = time.Unix(created, 0)
+	return x, nil
+}
+
+func (s *Store) GetTaskStat(id int64) (TaskStat, error) {
+	return scanTaskStat(s.db.QueryRow(historyQuery+` WHERE t.id=? GROUP BY t.id`, id))
+}
+
+func (s *Store) History() ([]TaskStat, error) {
+	rows, err := s.db.Query(historyQuery + ` GROUP BY t.id ORDER BY t.id DESC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []TaskStat
 	for rows.Next() {
-		var x TaskStat
-		var created int64
-		if err := rows.Scan(&x.ID, &x.Name, &x.Status, &created, &x.FocusSecs, &x.BreakSecs,
-			&x.Pomodoros, &x.FocusExt, &x.BreakExt, &x.Pauses); err != nil {
+		x, err := scanTaskStat(rows)
+		if err != nil {
 			return nil, err
 		}
-		x.CreatedAt = time.Unix(created, 0)
 		out = append(out, x)
 	}
 	return out, rows.Err()
+}
+
+// ---- todos ----
+
+func (s *Store) TodosFor(taskID int64) ([]Todo, error) {
+	rows, err := s.db.Query(`SELECT id,task_id,title,done,position,created_at,updated_at
+		FROM todos WHERE task_id=? ORDER BY position ASC, id ASC`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Todo
+	for rows.Next() {
+		var td Todo
+		var done int
+		var created, updated int64
+		if err := rows.Scan(&td.ID, &td.TaskID, &td.Title, &done, &td.Position, &created, &updated); err != nil {
+			return nil, err
+		}
+		td.Done = done != 0
+		td.CreatedAt = time.Unix(created, 0)
+		td.UpdatedAt = time.Unix(updated, 0)
+		out = append(out, td)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddTodo(taskID int64, title string, done bool) (int64, error) {
+	now := time.Now().Unix()
+	var pos int
+	_ = s.db.QueryRow(`SELECT COALESCE(MAX(position), -1) + 1 FROM todos WHERE task_id=?`, taskID).Scan(&pos)
+	d := 0
+	if done {
+		d = 1
+	}
+	r, err := s.db.Exec(`INSERT INTO todos(task_id,title,done,position,created_at,updated_at) VALUES(?,?,?,?,?,?)`,
+		taskID, title, d, pos, now, now)
+	if err != nil {
+		return 0, err
+	}
+	return r.LastInsertId()
+}
+
+func (s *Store) UpdateTodoTitle(id int64, title string) error {
+	_, err := s.db.Exec(`UPDATE todos SET title=?, updated_at=? WHERE id=?`, title, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) SetTodoDone(id int64, done bool) error {
+	d := 0
+	if done {
+		d = 1
+	}
+	_, err := s.db.Exec(`UPDATE todos SET done=?, updated_at=? WHERE id=?`, d, time.Now().Unix(), id)
+	return err
+}
+
+func (s *Store) DeleteTodo(id int64) error {
+	_, err := s.db.Exec(`DELETE FROM todos WHERE id=?`, id)
+	return err
+}
+
+func (s *Store) UncheckedTodoCount(taskID int64) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM todos WHERE task_id=? AND done=0`, taskID).Scan(&n)
+	return n, err
 }
 
 // ---- focused apps ----

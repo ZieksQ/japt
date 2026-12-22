@@ -95,10 +95,21 @@ type Model struct {
 	focus  int
 	editID int64 // task being edited in the form (0 = new task)
 
-	pk         *picker // Obsidian import / export chooser
-	vaultItems []obsidian.Item
-	vaultFiles []string
+	pk         *picker // Obsidian import chooser
+	vaultNotes []obsidian.NoteInfo
 	exportTask store.Task
+
+	exportPrompt bool
+	exportInput  textinput.Model
+
+	todoOpen   bool
+	todos      []store.Todo
+	todoCur    int
+	todoMode   todoMode
+	todoInput  textinput.Model
+	todoEditID int64
+
+	helpOpen bool
 
 	t   *timer
 	gen int
@@ -176,6 +187,20 @@ func (m *Model) center(s string) string {
 	return s
 }
 
+func (m *Model) renderBox(st lipgloss.Style, content string) string {
+	if m.w > 0 {
+		padX := 4
+		if m.w < 72 {
+			padX = 2
+		}
+		st = st.Padding(1, padX).MaxWidth(max(20, m.w-2))
+	}
+	if m.h > 0 {
+		st = st.MaxHeight(max(8, m.h))
+	}
+	return m.center(st.Render(content))
+}
+
 func (m *Model) hint(s string) string { return m.sty.muted.Render(s) }
 
 // trunc shortens s to at most n runes, ending in "…".
@@ -197,12 +222,29 @@ func (m *Model) selectTask(id int64) {
 }
 
 // finishTask marks a task done and, when it is linked to an Obsidian note,
-// ticks its checkbox there. The returned text is a status message (may be empty).
+// updates its frontmatter status (or ticks its legacy checkbox).
 func (m *Model) finishTask(id int64) string {
 	_ = m.db.FinishTask(id)
 	l, ok := m.db.GetLink(id)
 	if !ok {
 		return ""
+	}
+	if l.Line == 0 {
+		meta := obsidian.NoteMeta{Status: "done"}
+		if st, err := m.db.GetTaskStat(id); err == nil {
+			meta.FocusTime = fmtDur(st.FocusSecs)
+			meta.BreakTime = fmtDur(st.BreakSecs)
+			meta.TotalTime = fmtDur(st.FocusSecs + st.BreakSecs)
+			meta.Pomodoros = st.Pomodoros
+			meta.Pauses = st.Pauses
+			meta.FocusExtensions = st.FocusExt
+			meta.BreakExtensions = st.BreakExt
+			meta.UncheckedTodos = st.TodosUnchecked
+		}
+		if err := obsidian.SetFrontmatterMeta(l.Path, meta); err != nil {
+			return "Marked done, but couldn’t update status in Obsidian: " + err.Error()
+		}
+		return "Done — updated status & stats in Obsidian"
 	}
 	if err := obsidian.Check(l.Path, l.Line, l.Raw); err != nil {
 		return "Marked done, but couldn’t tick it in Obsidian: " + err.Error()
@@ -221,15 +263,19 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.onTick(msg)
 	case scanDoneMsg:
 		return m.onScanDone(msg)
-	case filesDoneMsg:
-		return m.onFilesDone(msg)
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			m.shutdown()
 			return m, tea.Quit
 		}
+		if m.helpOpen {
+			return m.commandsKey(msg)
+		}
 		switch m.sc {
 		case scMenu:
+			if m.exportPrompt {
+				return m.exportKey(msg)
+			}
 			return m.menuKey(msg)
 		case scForm:
 			return m.formKey(msg)
@@ -251,6 +297,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.pk.input, cmd = m.pk.input.Update(msg)
 		return m, cmd
 	}
+	if m.sc == scMenu && m.exportPrompt {
+		var cmd tea.Cmd
+		m.exportInput, cmd = m.exportInput.Update(msg)
+		return m, cmd
+	}
+	if m.sc == scTimer && m.todoOpen && m.todoMode != todoList {
+		var cmd tea.Cmd
+		m.todoInput, cmd = m.todoInput.Update(msg)
+		return m, cmd
+	}
 	return m, nil
 }
 
@@ -267,7 +323,7 @@ func (m *Model) shutdown() {
 
 func (m *Model) menuKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	key := k.String()
-	if key != "x" {
+	if key != "x" && !(m.confirm && key == "y") {
 		m.confirm = false
 	}
 	m.msg = ""
@@ -296,17 +352,30 @@ func (m *Model) menuKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.startExport()
 	case "h":
 		m.openHistory()
+	case "/":
+		m.helpOpen = true
+		return m, nil
+	case "c":
+		m.toggleCommands()
+		return m, nil
 	case "enter":
 		if len(m.tasks) > 0 {
 			return m, m.openTimer(m.tasks[m.cursor])
 		}
-	case "x":
+	case "x", "y":
+		if key == "y" && !m.confirm {
+			break
+		}
 		if len(m.tasks) == 0 {
 			break
 		}
 		if !m.confirm {
 			m.confirm = true
-			m.msg = "Press x again to mark “" + trunc(m.tasks[m.cursor].Name, 40) + "” as done"
+			if unchecked, _ := m.db.UncheckedTodoCount(m.tasks[m.cursor].ID); unchecked > 0 {
+				m.msg = fmt.Sprintf("%d todo(s) unchecked — are you sure you want to leave them unchecked? Press x again (or y) to mark done", unchecked)
+			} else {
+				m.msg = "Press x again to mark “" + trunc(m.tasks[m.cursor].Name, 40) + "” as done"
+			}
 			break
 		}
 		m.confirm = false
@@ -318,33 +387,49 @@ func (m *Model) menuKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) menuView() string {
+	if m.exportPrompt {
+		return m.exportView()
+	}
 	var b strings.Builder
 	b.WriteString(m.sty.primary.Bold(true).Render("JAPT") + m.sty.muted.Render("  just another pomodoro timer") + "\n\n")
 	if len(m.tasks) == 0 {
 		b.WriteString(m.sty.muted.Render("No active tasks. Press n to create one.") + "\n")
-	}
-	for i, t := range m.tasks {
-		left := fmt.Sprintf("%02d:%02d", t.Remaining/60, t.Remaining%60)
-		info := fmt.Sprintf("%d done · next: %s · %s left", t.WorkDone, m.label(t.Phase), left)
-		if m.linked[t.ID] {
-			info += " · obsidian"
+	} else {
+		maxRows := len(m.tasks)
+		if m.h > 0 {
+			maxRows = max(3, min(len(m.tasks), m.h-12))
 		}
-		name := trunc(t.Name, 50)
-		if i == m.cursor {
-			b.WriteString(m.sty.primary.Bold(true).Render("▸ "+name) + "  " + m.sty.muted.Render(info) + "\n")
-		} else {
-			b.WriteString(m.sty.text.Render("  "+name) + "  " + m.sty.muted.Render(info) + "\n")
+		top := 0
+		if m.cursor >= maxRows {
+			top = m.cursor - maxRows + 1
+		}
+		end := min(len(m.tasks), top+maxRows)
+		for i := top; i < end; i++ {
+			t := m.tasks[i]
+			left := fmt.Sprintf("%02d:%02d", t.Remaining/60, t.Remaining%60)
+			info := fmt.Sprintf("%d done · next: %s · %s left", t.WorkDone, m.label(t.Phase), left)
+			if m.linked[t.ID] {
+				info += " · obsidian"
+			}
+			name := trunc(t.Name, 50)
+			if i == m.cursor {
+				b.WriteString(m.sty.primary.Bold(true).Render("▸ "+name) + "  " + m.sty.muted.Render(info) + "\n")
+			} else {
+				b.WriteString(m.sty.text.Render("  "+name) + "  " + m.sty.muted.Render(info) + "\n")
+			}
 		}
 	}
 	b.WriteString("\n")
 	if m.msg != "" {
 		b.WriteString(m.sty.accent.Render(m.msg) + "\n\n")
 	}
-	b.WriteString(m.hint("↑/↓ select · enter resume · n new · t edit · h history · x done · q quit"))
-	if m.cfg.Obsidian.Vault != "" {
-		b.WriteString("\n" + m.hint("i import from Obsidian · o export task to Obsidian"))
+	if m.cfg.UI.ShowCommands {
+		b.WriteString(m.hint("↑/↓ select · enter resume · n new · t edit · h history · x done · / cmds · q quit"))
+		if m.cfg.Obsidian.Vault != "" {
+			b.WriteString("\n" + m.hint("i import from Obsidian · o export task to Obsidian"))
+		}
 	}
-	return m.center(m.sty.box.Render(b.String()))
+	return m.renderBox(m.sty.box, b.String())
 }
 
 // ---------------------------------------------------------------- form
@@ -502,12 +587,14 @@ func (m *Model) formView() string {
 	if m.msg != "" {
 		b.WriteString(m.sty.danger.Render(m.msg) + "\n\n")
 	}
-	if m.editID != 0 {
-		b.WriteString(m.hint("enter next / save on last field · tab move · esc cancel\nempty fields keep their current value"))
-	} else {
-		b.WriteString(m.hint("enter next / start on last field · tab move · esc cancel\nempty fields use the defaults shown"))
+	if m.cfg.UI.ShowCommands {
+		if m.editID != 0 {
+			b.WriteString(m.hint("enter next / save on last field · tab move · esc cancel\nempty fields keep their current value"))
+		} else {
+			b.WriteString(m.hint("enter next / start on last field · tab move · esc cancel\nempty fields use the defaults shown"))
+		}
 	}
-	return m.center(m.sty.box.Render(b.String()))
+	return m.renderBox(m.sty.box, b.String())
 }
 
 // ---------------------------------------------------------------- timer
@@ -535,6 +622,8 @@ func (m *Model) openTimer(task store.Task) tea.Cmd {
 		}
 	}
 	m.t, m.sc, m.msg, m.confirm = t, scTimer, "", false
+	m.todoOpen, m.todoMode, m.todoCur = false, todoList, 0
+	m.reloadTodos()
 	m.gen++
 	return m.tick()
 }
@@ -679,8 +768,11 @@ func (m *Model) leaveTimer() {
 }
 
 func (m *Model) timerKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.todoOpen {
+		return m.todoKey(k)
+	}
 	key := k.String()
-	if key != "d" {
+	if key != "d" && !(m.confirm && key == "y") {
 		m.confirm, m.msg = false, ""
 	}
 	switch key {
@@ -692,13 +784,29 @@ func (m *Model) timerKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "+", "=":
 		m.addMinute()
+	case "t":
+		return m, m.openTodo()
+	case "/":
+		m.helpOpen = true
+		return m, nil
+	case "c":
+		m.toggleCommands()
+		return m, nil
 	case "s":
 		m.finish("skipped")
 	case "[", "]", "a", "m", "l":
 		m.musicKey(key)
-	case "d":
+	case "d", "y":
+		if key == "y" && !m.confirm {
+			break
+		}
 		if !m.confirm {
-			m.confirm, m.msg = true, "Press d again to finish this task for good"
+			m.confirm = true
+			if unchecked, _ := m.db.UncheckedTodoCount(m.t.task.ID); unchecked > 0 {
+				m.msg = fmt.Sprintf("%d todo(s) unchecked — are you sure you want to leave them unchecked? Press d again (or y) to finish", unchecked)
+			} else {
+				m.msg = "Press d again to finish this task for good"
+			}
 			break
 		}
 		m.rec.End()
@@ -738,14 +846,14 @@ func (m *Model) musicKey(key string) {
 	}
 }
 
-// musicLines is the minimal two-line music display: what's playing, then the keys.
-func (m *Model) musicLines() []string {
+// musicLine is a compact one-line music status for the timer screen.
+func (m *Model) musicLine() string {
 	st := m.snd.Music.Status()
 	if !st.Available {
-		return nil
+		return ""
 	}
 	if st.Err != "" {
-		return []string{m.sty.muted.Render("♪ " + st.Err)}
+		return m.sty.muted.Render("♪ " + st.Err)
 	}
 	icon := "♪"
 	if st.Paused {
@@ -755,36 +863,17 @@ func (m *Model) musicLines() []string {
 	if st.Artist != "" {
 		name += " — " + st.Artist
 	}
-	line := icon + " " + trunc(name, 48)
+	line := icon + " " + trunc(name, 42)
 	if st.Total > 1 {
 		line += fmt.Sprintf("  %d/%d", st.Pos, st.Total)
 	}
-	var keys []string
-	if st.Total > 1 {
-		keys = append(keys, "[ prev")
-	}
-	if st.UserPaused {
-		keys = append(keys, "a play")
-	} else {
-		keys = append(keys, "a pause")
-	}
-	if st.Total > 1 {
-		keys = append(keys, "] next")
-	}
-	if st.CanMute {
-		if st.Muted {
-			keys = append(keys, "m unmute")
-		} else {
-			keys = append(keys, "m mute")
-		}
-	}
-	if st.Total > 1 {
-		keys = append(keys, "l mode:"+st.Mode.String())
-	}
-	return []string{m.sty.muted.Render(line), m.sty.muted.Render(strings.Join(keys, " · "))}
+	return m.sty.muted.Render(line)
 }
 
 func (m *Model) timerView() string {
+	if m.todoOpen {
+		return m.todoView()
+	}
 	t := m.t
 	ph := t.task.Phase
 	ps := m.sty.phase(ph)
@@ -807,60 +896,77 @@ func (m *Model) timerView() string {
 	for i := 0; i < n; i++ {
 		switch {
 		case i < cyc:
-			dots = append(dots, m.sty.work.Render("●"))
+			dots = append(dots, ps.Render("●"))
 		case i == cyc && ph == phWork:
-			dots = append(dots, m.sty.work.Render("◉"))
+			dots = append(dots, ps.Render("◉"))
 		default:
 			dots = append(dots, m.sty.muted.Render("○"))
 		}
 	}
 
-	status := m.sty.accent.Render("▶ RUNNING")
+	status := ps.Bold(true).Render("▶ RUNNING")
 	if !t.running && t.started {
 		status = m.sty.accent.Render("⏸ PAUSED")
 	} else if !t.running {
-		status = m.sty.accent.Render("● READY — press space to start")
+		status = m.sty.muted.Render("● READY")
 		if m.snd.Ringing() {
-			status = m.sty.accent.Render("● ALARM — press space to start")
+			status = m.sty.accent.Render("● ALARM")
 		}
 	}
 
+	meta := []string{status, m.sty.muted.Render(fmt.Sprintf("%d pomos", t.task.WorkDone))}
+	if done, total := m.todoSummary(); total > 0 {
+		meta = append(meta, m.sty.muted.Render(fmt.Sprintf("%d/%d todos", done, total)))
+	}
+	if t.ext > 0 {
+		meta = append(meta, m.sty.muted.Render(fmt.Sprintf("+%dm", t.ext)))
+	}
+	if t.pauses > 0 {
+		meta = append(meta, m.sty.muted.Render(fmt.Sprintf("%d pauses", t.pauses)))
+	}
+
 	rows := []string{
-		m.sty.text.Bold(true).Render(trunc(t.task.Name, 48)),
+		m.sty.text.Bold(true).Render(trunc(t.task.Name, 44)),
 		ps.Bold(true).Render(m.label(ph)) + "  " + strings.Join(dots, " "),
 		"",
 		ps.Bold(true).Render(clock),
 	}
 	if m.cfg.UI.ProgressBar {
-		width := 36
+		width := 34
+		if m.w > 0 {
+			width = min(34, max(16, m.w-18))
+		}
 		ratio := 1 - left.Seconds()/math.Max(t.total.Seconds(), 1)
 		f := int(math.Round(ratio * float64(width)))
 		f = max(0, min(width, f))
 		rows = append(rows, "",
 			ps.Render(strings.Repeat(m.cfg.UI.BarFilled, f))+m.sty.muted.Render(strings.Repeat(m.cfg.UI.BarEmpty, width-f)))
 	}
-	rows = append(rows, "", status,
-		m.sty.muted.Render(fmt.Sprintf("+1m ×%d · paused ×%d · pomodoros %d", t.ext, t.pauses, t.task.WorkDone)))
+	rows = append(rows, "", strings.Join(meta, m.sty.muted.Render("  ·  ")))
 	if tl := m.trackLine(); tl != "" {
 		rows = append(rows, m.sty.muted.Render(tl))
 	}
 	if ph == phWork {
-		if ml := m.musicLines(); len(ml) > 0 {
-			rows = append(rows, "")
-			rows = append(rows, ml...)
+		if ml := m.musicLine(); ml != "" {
+			rows = append(rows, ml)
 		}
 	}
 	if m.msg != "" {
 		rows = append(rows, "", m.sty.danger.Render(m.msg))
 	}
-	rows = append(rows, "", m.hint("space pause · + add 1 min · s skip · d done · esc menu"))
+	if m.cfg.UI.ShowCommands {
+		rows = append(rows, "", m.hint("space start/pause · t todos · / cmds · esc menu"))
+	}
 	body := lipgloss.JoinVertical(lipgloss.Center, rows...)
-	return m.center(m.sty.box.Render(body))
+	return m.renderBox(m.sty.timerBox(ph, t.running), body)
 }
 
 // ---------------------------------------------------------------- view
 
 func (m *Model) View() string {
+	if m.helpOpen {
+		return m.commandsView()
+	}
 	switch m.sc {
 	case scForm:
 		return m.formView()

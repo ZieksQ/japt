@@ -199,6 +199,61 @@ func TestAppendRejectsOutsideVault(t *testing.T) {
 	}
 }
 
+func TestNoteImportExportAndStatusSync(t *testing.T) {
+	d := t.TempDir()
+	write(t, d, "alpha.md", "# Alpha\n- [ ] one\n- [x] two\n")
+	write(t, d, ".obsidian/hidden.md", "- [ ] hidden\n")
+
+	notes, err := ScanNotes(d)
+	if err != nil || len(notes) != 1 {
+		t.Fatalf("notes = %+v, %v", notes, err)
+	}
+	if notes[0].Title != "alpha" || notes[0].Open != 1 || notes[0].Done != 1 {
+		t.Fatalf("note = %+v", notes[0])
+	}
+
+	cbs, err := ReadCheckboxes(notes[0].Path)
+	if err != nil || len(cbs) != 2 || cbs[0].Done || !cbs[1].Done {
+		t.Fatalf("cbs = %+v, %v", cbs, err)
+	}
+
+	// CreateNote with frontmatter status and checkboxes (no # title header)
+	p, err := CreateNote(d, "My Task.md", "active", []Checkbox{
+		{Text: "todo 1", Done: false},
+		{Text: "todo 2", Done: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(p)
+	s := string(data)
+	if !strings.Contains(s, "status: active") || strings.Contains(s, "# My Task") ||
+		!strings.Contains(s, "- [ ] todo 1") || !strings.Contains(s, "- [x] todo 2") {
+		t.Fatalf("created note:\n%s", s)
+	}
+
+	// SyncNoteCheckboxes updates checkboxes while keeping frontmatter
+	if err := SyncNoteCheckboxes(p, []Checkbox{{Text: "todo 1", Done: true}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetFrontmatterMeta(p, NoteMeta{
+		Status: "done", FocusTime: "25m", BreakTime: "5m", TotalTime: "30m",
+		Pomodoros: 1, Pauses: 2, FocusExtensions: 1, BreakExtensions: 0, UncheckedTodos: 0,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ = os.ReadFile(p)
+	s = string(data)
+	for _, want := range []string{"status: done", "focus_time: 25m", "break_time: 5m", "total_time: 30m", "pomodoros: 1", "pauses: 2", "focus_extensions: 1", "unchecked_todos: 0", "- [x] todo 1"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("missing %q in synced note:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "todo 2") {
+		t.Fatalf("todo 2 should have been removed:\n%s", s)
+	}
+}
+
 func TestFilesSkipsHiddenAndNonMD(t *testing.T) {
 	d := vault(t)
 	f, err := Files(d)

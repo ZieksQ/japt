@@ -139,17 +139,35 @@ func (s summary) avgs() averages {
 
 func (m *Model) openHistory() {
 	m.stats, _ = m.db.History()
+	todoTitle, todoWidth := "Left", 6
+	if m.cfg.History.TodoDisplay == "ratio" {
+		todoTitle, todoWidth = "Todos", 7
+	}
+	taskW := 18
+	if m.w > 0 && m.w < 96 {
+		taskW = max(8, 18-(96-m.w)/2)
+	}
 	cols := []table.Column{
-		{Title: "Task", Width: 18}, {Title: "Status", Width: 7}, {Title: "Pomos", Width: 6},
+		{Title: "Task", Width: taskW}, {Title: "Status", Width: 7}, {Title: "Pomos", Width: 6},
 		{Title: "Focus", Width: 8}, {Title: "Break", Width: 8}, {Title: "Total", Width: 8},
 		{Title: "+1m F", Width: 6}, {Title: "+1m B", Width: 6}, {Title: "Pauses", Width: 7},
+		{Title: todoTitle, Width: todoWidth},
 	}
 	var rows []table.Row
 	for _, s := range m.stats {
+		todoCell := "-"
+		if s.TodosTotal > 0 {
+			if m.cfg.History.TodoDisplay == "ratio" {
+				todoCell = fmt.Sprintf("%d/%d", s.TodosTotal-s.TodosUnchecked, s.TodosTotal)
+			} else {
+				todoCell = strconv.Itoa(s.TodosUnchecked)
+			}
+		}
 		rows = append(rows, table.Row{
 			s.Name, s.Status, strconv.Itoa(s.Pomodoros),
 			fmtDur(s.FocusSecs), fmtDur(s.BreakSecs), fmtDur(s.FocusSecs + s.BreakSecs),
 			strconv.Itoa(s.FocusExt), strconv.Itoa(s.BreakExt), strconv.Itoa(s.Pauses),
+			todoCell,
 		})
 	}
 	height := max(3, min(len(rows)+1, 6))
@@ -225,6 +243,12 @@ func (m *Model) historyKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch k.String() {
 	case "esc", "q", "h":
 		m.sc = scMenu
+		return m, nil
+	case "/":
+		m.helpOpen = true
+		return m, nil
+	case "c":
+		m.toggleCommands()
 		return m, nil
 	case "tab", "shift+tab":
 		m.hTab = (m.hTab + 1) % 2
@@ -438,12 +462,27 @@ func (m *Model) historyView() string {
 	b.WriteString(m.sty.primary.Bold(true).Render("History") + "   " + m.tabsLine() + "\n\n")
 	if m.hTab == tabAll {
 		b.WriteString(m.allView())
-		b.WriteString("\n\n" + m.hint("tab tasks · ←/→ range · esc back"))
+		if m.cfg.UI.ShowCommands {
+			b.WriteString("\n\n" + m.hint("tab tasks · ←/→ range · / cmds · esc back"))
+		}
 	} else {
 		b.WriteString(m.tasksView())
-		b.WriteString("\n\n" + m.hint("↑/↓ select task · tab all · esc back"))
+		if m.cfg.UI.ShowCommands {
+			b.WriteString("\n\n" + m.hint("↑/↓ select task · tab all · / cmds · esc back"))
+		}
 	}
-	return lipgloss.NewStyle().Padding(1, 2).Render(b.String())
+	st := lipgloss.NewStyle().Padding(1, 2)
+	if m.w > 0 {
+		st = st.MaxWidth(m.w)
+	}
+	if m.h > 0 {
+		st = st.MaxHeight(m.h)
+	}
+	out := st.Render(b.String())
+	if m.w > 0 && m.h > 0 {
+		return lipgloss.Place(m.w, m.h, lipgloss.Center, lipgloss.Top, out)
+	}
+	return out
 }
 
 // trackLine is the one-line app-tracking status on the timer screen.

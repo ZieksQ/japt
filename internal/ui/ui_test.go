@@ -108,24 +108,21 @@ func (e *env) read(rel string) string {
 	return string(b)
 }
 
-func TestImportSingleThenSetTimesThenDoneTicksVault(t *testing.T) {
+func TestImportSingleNoteThenSetTimesThenDoneUpdatesStatus(t *testing.T) {
 	e := newEnv(t)
 	e.press("i")
-	if e.m.sc != scPick || len(e.m.pk.all) != 3 {
+	if e.m.sc != scPick || len(e.m.pk.all) != 2 {
 		t.Fatalf("picker: sc=%v items=%d msg=%q", e.m.sc, len(e.m.pk.all), e.m.msg)
 	}
-	e.typ("report acme") // every word must match; wikilink is flattened to "Acme"
+	e.typ("inbox")
 	if len(e.m.pk.shown) != 1 {
 		t.Fatalf("filter: %d shown", len(e.m.pk.shown))
-	}
-	if v := e.m.View(); !strings.Contains(v, "Write quarterly report for Acme") {
-		t.Fatalf("view missing task:\n%s", v)
 	}
 	e.press("enter")
 	if e.m.sc != scForm || e.m.editID == 0 {
 		t.Fatalf("a single import should open the edit form, sc=%v", e.m.sc)
 	}
-	if got := e.m.inputs[0].Value(); got != "Write quarterly report for Acme" {
+	if got := e.m.inputs[0].Value(); got != "inbox" {
 		t.Fatalf("title prefill %q", got)
 	}
 	// set focus time to 40, leave the rest, enter x5 to save
@@ -144,22 +141,35 @@ func TestImportSingleThenSetTimesThenDoneTicksVault(t *testing.T) {
 	if !e.m.linked[task.ID] {
 		t.Fatal("task should be linked")
 	}
-	// already imported tasks are hidden next time
+	todos, err := e.m.db.TodosFor(task.ID)
+	if err != nil || len(todos) != 3 {
+		t.Fatalf("expected 3 imported todos, got %+v (%v)", todos, err)
+	}
+	if todos[0].Done || !todos[1].Done || todos[2].Done {
+		t.Fatalf("unexpected todo states: %+v", todos)
+	}
+
+	// already imported note is hidden next time
 	e.press("i")
-	if len(e.m.pk.all) != 2 {
-		t.Fatalf("imported task should be hidden, have %d", len(e.m.pk.all))
+	if len(e.m.pk.all) != 1 {
+		t.Fatalf("imported note should be hidden, have %d", len(e.m.pk.all))
 	}
 	e.press("esc")
 	if e.m.sc != scMenu {
 		t.Fatal("esc should close picker")
 	}
-	// finishing the task ticks the box
-	e.press("x", "x")
-	if !strings.Contains(e.read("inbox.md"), "- [x] Write quarterly report for [[Acme Corp|Acme]]") {
-		t.Fatalf("vault not ticked:\n%s", e.read("inbox.md"))
+	// finishing a task with unchecked todos prompts first, then updates Obsidian status
+	e.press("x")
+	if !e.m.confirm || !strings.Contains(e.m.msg, "unchecked") {
+		t.Fatalf("expected unchecked warning, confirm=%v msg=%q", e.m.confirm, e.m.msg)
 	}
-	if !strings.Contains(e.m.msg, "Obsidian") {
-		t.Fatalf("msg %q", e.m.msg)
+	e.press("y")
+	if !strings.Contains(e.read("inbox.md"), "status: done") {
+		t.Fatalf("vault status not updated:\n%s", e.read("inbox.md"))
+	}
+	// unchecked checkboxes stay unchecked
+	if !strings.Contains(e.read("inbox.md"), "- [ ] Write quarterly report for [[Acme Corp|Acme]]") {
+		t.Fatalf("unchecked todo should remain unchecked:\n%s", e.read("inbox.md"))
 	}
 	if len(e.m.tasks) != 0 {
 		t.Fatalf("task should be gone from active list: %v", e.names())
@@ -169,11 +179,11 @@ func TestImportSingleThenSetTimesThenDoneTicksVault(t *testing.T) {
 func TestBulkImportAllAndSetTimesLater(t *testing.T) {
 	e := newEnv(t)
 	e.press("i", "ctrl+a")
-	if len(e.m.pk.sel) != 3 {
+	if len(e.m.pk.sel) != 2 {
 		t.Fatalf("ctrl+a selected %d", len(e.m.pk.sel))
 	}
 	e.press("enter")
-	if e.m.sc != scMenu || len(e.m.tasks) != 3 || !strings.Contains(e.m.msg, "Imported 3") {
+	if e.m.sc != scMenu || len(e.m.tasks) != 2 || !strings.Contains(e.m.msg, "Imported 2") {
 		t.Fatalf("sc=%v tasks=%v msg=%q", e.m.sc, e.names(), e.m.msg)
 	}
 	for _, tk := range e.m.tasks {
@@ -216,7 +226,7 @@ func TestEditRejectsDuplicateName(t *testing.T) {
 	}
 }
 
-func TestExportThenDoneTicksTheNewLine(t *testing.T) {
+func TestExportCreatesNewNoteWithTodosAndStatus(t *testing.T) {
 	e := newEnv(t)
 	e.feed(key("n"))
 	e.typ("Plan the offsite")
@@ -226,36 +236,99 @@ func TestExportThenDoneTicksTheNewLine(t *testing.T) {
 	if e.m.sc != scTimer {
 		t.Fatalf("new task should open the timer, sc=%v", e.m.sc)
 	}
+	// add 2 todos and check 1 while timer is running
+	e.feed(key(" "))
+	if !e.m.t.running {
+		t.Fatal("timer should be running")
+	}
+	e.feed(key("t"))
+	if !e.m.todoOpen || !e.m.t.running {
+		t.Fatalf("todo should open without pausing timer: open=%v running=%v", e.m.todoOpen, e.m.t.running)
+	}
+	e.feed(key("a"))
+	e.typ("Book venue")
+	e.feed(key("enter"))
+	e.feed(key("a"))
+	e.typ("Send invites")
+	e.feed(key("enter"))
+	e.feed(key(" ")) // check Send invites
+	e.feed(key("t")) // close todo overlay
+	if e.m.todoOpen || !e.m.t.running {
+		t.Fatalf("todo should close without pausing: open=%v running=%v", e.m.todoOpen, e.m.t.running)
+	}
+
 	e.feed(key("esc")) // back to menu
 	e.press("o")
-	if e.m.sc != scPick || e.m.pk.kind != pickExport {
-		t.Fatalf("export picker: sc=%v msg=%q", e.m.sc, e.m.msg)
+	if !e.m.exportPrompt {
+		t.Fatalf("expected export filename prompt, msg=%q", e.m.msg)
 	}
-	e.typ("inbox")
 	e.press("enter")
-	if e.m.sc != scMenu || !strings.Contains(e.m.msg, "Added to inbox.md") {
+	if e.m.sc != scMenu || !strings.Contains(e.m.msg, "Exported to Plan the offsite.md") {
 		t.Fatalf("msg=%q", e.m.msg)
 	}
-	want := "# Inbox\n- [ ] Write quarterly report for [[Acme Corp|Acme]]\n- [x] Already done\n- [ ] Email Sam ^blk1\n- [ ] Plan the offsite\n"
-	if e.read("inbox.md") != want {
-		t.Fatalf("appended wrong:\n%s", e.read("inbox.md"))
+	content := e.read("Plan the offsite.md")
+	if !strings.Contains(content, "status: active") || strings.Contains(content, "# Plan the offsite") ||
+		!strings.Contains(content, "- [ ] Book venue") || !strings.Contains(content, "- [x] Send invites") {
+		t.Fatalf("exported note wrong:\n%s", content)
 	}
 	// exporting twice is refused
 	e.press("o")
 	if e.m.sc != scMenu || !strings.Contains(e.m.msg, "already linked") {
 		t.Fatalf("msg=%q", e.m.msg)
 	}
-	// the exported task is not offered for import again
-	e.press("i")
-	for _, it := range e.m.pk.all {
-		if strings.Contains(it.label, "Plan the offsite") {
-			t.Fatal("exported task offered for import")
+	// finishing with 1 unchecked todo prompts, then updates status: done + stats metadata
+	e.press("x")
+	if !e.m.confirm || !strings.Contains(e.m.msg, "1 todo(s) unchecked") {
+		t.Fatalf("expected unchecked warning, msg=%q", e.m.msg)
+	}
+	e.press("x")
+	doneNote := e.read("Plan the offsite.md")
+	for _, want := range []string{"status: done", "focus_time:", "break_time:", "total_time:", "pomodoros: 0", "unchecked_todos: 1"} {
+		if !strings.Contains(doneNote, want) {
+			t.Fatalf("missing %q in finished note:\n%s", want, doneNote)
 		}
 	}
-	e.press("esc")
-	e.press("x", "x")
-	if !strings.Contains(e.read("inbox.md"), "- [x] Plan the offsite\n") {
-		t.Fatalf("not ticked:\n%s", e.read("inbox.md"))
+}
+
+func TestTodoCRUDAndHistoryLeftColumn(t *testing.T) {
+	e := newEnv(t)
+	e.feed(key("n"))
+	e.typ("Build feature")
+	for i := 0; i < 5; i++ {
+		e.feed(key("enter"))
+	}
+	e.feed(key("t"))
+	e.feed(key("a"))
+	e.typ("Write code")
+	e.feed(key("enter"))
+	e.feed(key("a"))
+	e.typ("Write tests")
+	e.feed(key("enter"))
+	// edit second todo
+	e.feed(key("e"))
+	e.typ(" v2")
+	e.feed(key("enter"))
+	// delete second todo
+	e.feed(key("d"))
+	if len(e.m.todos) != 1 || e.m.todos[0].Title != "Write code" {
+		t.Fatalf("todos = %+v", e.m.todos)
+	}
+	e.feed(key("t"))
+	// try finishing with unchecked todo
+	e.feed(key("d"))
+	if !e.m.confirm || !strings.Contains(e.m.msg, "1 todo(s) unchecked") {
+		t.Fatalf("expected warning, msg=%q", e.m.msg)
+	}
+	e.feed(key("y"))
+	if e.m.sc != scMenu {
+		t.Fatalf("expected menu after confirm, sc=%v", e.m.sc)
+	}
+	// check history Tasks tab shows Left column
+	e.feed(key("h"))
+	e.feed(key("tab"))
+	v := e.m.View()
+	if !strings.Contains(v, "Left") {
+		t.Fatalf("history missing Left column:\n%s", v)
 	}
 }
 
@@ -374,23 +447,62 @@ func TestTimerShowsMusicLinesOnlyInFocusAndKeysAreSafeWithoutMusic(t *testing.T)
 	}
 	e.m.snd.Music.Set(tracks, sound.ModeNext)
 	v := e.m.View()
-	for _, want := range []string{"♪ one  1/3", "[ prev", "a pause", "] next", "l mode:next"} {
-		if !strings.Contains(v, want) {
-			t.Fatalf("missing %q in:\n%s", want, v)
-		}
+	if !strings.Contains(v, "♪ one  1/3") {
+		t.Fatalf("missing music line in:\n%s", v)
 	}
 	e.feed(key("]"))
 	e.feed(key("l"))
 	e.feed(key("a"))
 	v = e.m.View()
-	for _, want := range []string{"⏸ two  2/3", "a play", "l mode:loop"} {
-		if !strings.Contains(v, want) {
-			t.Fatalf("missing %q in:\n%s", want, v)
+	if !strings.Contains(v, "⏸ two  2/3") {
+		t.Fatalf("missing paused music line in:\n%s", v)
+	}
+	// music keys appear in / commands during focus
+	e.feed(key("/"))
+	hv := e.m.View()
+	for _, want := range []string{"Commands · Pomodoro Timer", "[ / ]", "cycle playlist mode"} {
+		if !strings.Contains(hv, want) {
+			t.Fatalf("missing %q in commands:\n%s", want, hv)
 		}
 	}
+	e.feed(key("/"))
 	// breaks hide the music display
 	e.m.t.task.Phase = phShort
 	if strings.Contains(e.m.View(), "♪") || strings.Contains(e.m.View(), "⏸ two") {
 		t.Fatal("music line must be hidden during breaks")
+	}
+}
+
+func TestSlashCommandsAndShowCommandsToggle(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	e := newEnv(t)
+	if !strings.Contains(e.m.View(), "/ cmds") {
+		t.Fatalf("expected menu hints by default:\n%s", e.m.View())
+	}
+	// / opens Menu commands
+	e.feed(key("/"))
+	if !e.m.helpOpen || !strings.Contains(e.m.View(), "Commands · Menu") {
+		t.Fatalf("expected Menu commands overlay:\n%s", e.m.View())
+	}
+	// c toggles hints off and persists to config.toml
+	e.feed(key("c"))
+	if e.m.cfg.UI.ShowCommands {
+		t.Fatal("ShowCommands should be false")
+	}
+	if !strings.Contains(e.m.View(), "(hidden)") {
+		t.Fatalf("expected (hidden) in commands view:\n%s", e.m.View())
+	}
+	e.feed(key("esc"))
+	if strings.Contains(e.m.View(), "/ cmds") {
+		t.Fatalf("menu hints should be hidden:\n%s", e.m.View())
+	}
+	loaded, err := config.Load()
+	if err != nil || loaded.UI.ShowCommands {
+		t.Fatalf("persisted ShowCommands = %v, err = %v", loaded.UI.ShowCommands, err)
+	}
+	// c directly on menu toggles hints back on
+	e.feed(key("c"))
+	if !e.m.cfg.UI.ShowCommands || !strings.Contains(e.m.View(), "/ cmds") {
+		t.Fatalf("expected hints restored:\n%s", e.m.View())
 	}
 }

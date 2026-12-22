@@ -16,3 +16,8 @@ go.work.sum
 
 # Environment / local config files
 .env
+
+# Local AI Rules
+GEMINI.md
+AGENTS.md
+CLAUDE.md

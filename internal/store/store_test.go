@@ -122,3 +122,55 @@ func TestSessionsBetweenAndFirst(t *testing.T) {
 		t.Fatalf("between = %+v, %v", got, err)
 	}
 }
+
+func TestTodosAndHistoryCounts(t *testing.T) {
+	db := openTest(t)
+	a := mkTask(t, db, "alpha")
+	id1, err := db.AddTodo(a, "first", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id2, err := db.AddTodo(a, "second", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateTodoTitle(id1, "first edited"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetTodoDone(id1, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetTodoDone(id2, false); err != nil {
+		t.Fatal(err)
+	}
+
+	todos, err := db.TodosFor(a)
+	if err != nil || len(todos) != 2 {
+		t.Fatalf("todos = %+v, %v", todos, err)
+	}
+	if todos[0].Title != "first edited" || !todos[0].Done || todos[1].Done {
+		t.Fatalf("unexpected todos: %+v", todos)
+	}
+
+	if n, err := db.UncheckedTodoCount(a); err != nil || n != 1 {
+		t.Fatalf("unchecked = %d, %v", n, err)
+	}
+
+	// Ensure History() does not multiply session sums by todo rows
+	sid, _ := db.StartSession(a, "work", 1500)
+	_ = db.UpdateSession(sid, 1500, 1200, 0, 1, "completed")
+	stats, err := db.History()
+	if err != nil || len(stats) != 1 {
+		t.Fatalf("stats = %+v, %v", stats, err)
+	}
+	if stats[0].FocusSecs != 1200 || stats[0].Pomodoros != 1 || stats[0].TodosTotal != 2 || stats[0].TodosUnchecked != 1 {
+		t.Fatalf("stat = %+v", stats[0])
+	}
+
+	if err := db.DeleteTodo(id1); err != nil {
+		t.Fatal(err)
+	}
+	if todos, _ := db.TodosFor(a); len(todos) != 1 {
+		t.Fatalf("expected 1 todo after delete, got %d", len(todos))
+	}
+}
